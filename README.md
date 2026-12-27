@@ -173,6 +173,6 @@ To also remove the Tailscale Bridge plugin and hook, delete `%USERPROFILE%\.gemi
 
 Released under the **MIT License** — see [LICENSE](LICENSE) for full details.
 
-- **Gemini Web Composer & Tailscale Bridge Mod (`Antigravity-gemini-but-website`):** Copyright (c) 2026 **Vumb-VibeCoder (Asa)** — MIT License.
+- **Gemini Web Composer & Tailscale Bridge Mod (`Antigravity-gemini-but-website`):** Copyright (c) 2026 **Asa** — MIT License.
 - **Original Base Theme Engine (`antigravity-custom-theme-mod` — Tawa Rust Edition):** Copyright (c) 2026 **furinamikuvn (Nukumizu)** — [GitHub Repository](https://github.com/furinamikuvn/antigravity-custom-theme-mod) (MIT License).
 - **Original Upstream Project (`antigravity-custom-theme-skill`):** Copyright (c) 2026 **giakiet22102006** — [GitHub Repository](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT License).
