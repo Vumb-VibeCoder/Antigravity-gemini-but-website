@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tailscale-bridge": {
+      "command": "node",
+      "args": ["bin/server.mjs"]
+    }
+  }
+}

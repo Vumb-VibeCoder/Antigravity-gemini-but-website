@@ -337,13 +337,11 @@
     const rawCustomWp = localStorage.getItem(STORAGE_CUSTOM_WP);
     const customWp = rawCustomWp !== null ? rawCustomWp : (init.customWp || '');
     const rawCustomVid = localStorage.getItem(STORAGE_CUSTOM_VIDEO);
-    const customVideo = rawCustomVid !== null ? rawCustomVid : (init.customVideo || '');
+    const customVideo = (rawCustomVid !== null && rawCustomVid !== '') ? rawCustomVid : (init.customVideo || '');
     const savedImages = getMediaLibrary('image', init, customWp);
     const savedVideos = getMediaLibrary('video', init, customVideo);
     const taskVoices = getMediaLibrary('audio', init, '');
-    const taskVoiceEnabled = localStorage.getItem(STORAGE_TASK_VOICE_ENABLED) !== null
-      ? localStorage.getItem(STORAGE_TASK_VOICE_ENABLED) !== 'false'
-      : (init.taskVoiceEnabled !== undefined ? init.taskVoiceEnabled : true);
+    const taskVoiceEnabled = false;
     const rawTaskVol = localStorage.getItem(STORAGE_TASK_VOICE_VOL) ?? init.taskVoiceVol;
     const taskVoiceVol = rawTaskVol !== undefined && rawTaskVol !== null && rawTaskVol !== ''
       ? Math.max(0, Math.min(100, parseInt(rawTaskVol, 10)))
@@ -357,15 +355,9 @@
     const avatarSize = rawAvSize !== undefined && rawAvSize !== null && rawAvSize !== '' ? parseInt(rawAvSize, 10) : 32;
     const rawAvRad = localStorage.getItem(STORAGE_AVATAR_RADIUS) ?? init.avatarRadius;
     const avatarRadius = rawAvRad !== undefined && rawAvRad !== null && rawAvRad !== '' ? parseInt(rawAvRad, 10) : 50;
-    const bootIntro = localStorage.getItem(STORAGE_BOOT_INTRO) !== null
-      ? localStorage.getItem(STORAGE_BOOT_INTRO) !== 'false'
-      : (init.bootIntro !== undefined ? init.bootIntro : true);
-    const sketchReveal = localStorage.getItem(STORAGE_SKETCH_REVEAL) !== null
-      ? localStorage.getItem(STORAGE_SKETCH_REVEAL) !== 'false'
-      : (init.sketchReveal !== undefined ? init.sketchReveal : true);
-    const tawaGreeting = localStorage.getItem(STORAGE_TAWA_GREETING) !== null
-      ? localStorage.getItem(STORAGE_TAWA_GREETING) !== 'false'
-      : (init.tawaGreeting !== undefined ? init.tawaGreeting : true);
+    const bootIntro = false;
+    const sketchReveal = false;
+    const tawaGreeting = false;
     const cached = {
       themeName, bubbleName, inputStyle, dimming, wpEnabled, wpMode,
       customWp, customVideo, savedImages, savedVideos,
@@ -1688,6 +1680,14 @@
         backdrop-filter: none !important;
         border-radius: 14.5px !important;
         border: ${bubbleTheme.innerBorder || '1px solid rgba(255, 255, 255, 0.07)'} !important;
+        min-height: 112px !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: space-between !important;
+      }
+
+      .surface-composer-card [data-testid="input-box-bottom-toolbar"] {
+        margin-top: auto !important;
       }
 
       /* High-contrast pill badges for top composer bar (adaptive light/dark theme) */
@@ -2548,7 +2548,19 @@
   if (window.__AGY_MODAL_OBSERVER__) {
     window.__AGY_MODAL_OBSERVER__.disconnect();
   }
-  window.__AGY_MODAL_OBSERVER__ = new MutationObserver(scheduleTick);
+  window.__AGY_MODAL_OBSERVER__ = new MutationObserver((records) => {
+    let hasRelevant = false;
+    for (let i = 0; i < records.length; i += 1) {
+      const t = records[i].target;
+      const el = t && t.nodeType === 1 ? t : (t && t.parentElement);
+      if (el && el.closest && el.closest('.gw-turn, #agy-gw-inline-thread, #agy-gw-canvas, #agy-gw-attach-strip, #agy-gw-mention-pop, #agy-gw-model-menu, #agy-gw-ctx-menu, .gw-prompt-dock, .gw-inline-cmd, .gw-diff-backdrop')) {
+        continue;
+      }
+      hasRelevant = true;
+      break;
+    }
+    if (hasRelevant) scheduleTick();
+  });
   const observeRoot = document.body || document.documentElement;
   if (observeRoot) {
     window.__AGY_MODAL_OBSERVER__.observe(observeRoot, {
@@ -2558,7 +2570,368 @@
       attributeFilter: ['data-has-browser-hole', 'data-browser-hole', 'data-side-panel-open', 'data-aux-pane-open']
     });
   }
+  function initChibiPet() {
+    const stalePet = document.getElementById('agy-chibi-pet');
+    if (stalePet) stalePet.remove();
+    const staleBubble = document.getElementById('agy-chibi-pet-bubble');
+    if (staleBubble) staleBubble.remove();
+    if (window.__AGY_PET_TIMER__) {
+      clearInterval(window.__AGY_PET_TIMER__);
+      window.__AGY_PET_TIMER__ = null;
+    }
+    if (window.__AGY_PET_RAF__) {
+      cancelAnimationFrame(window.__AGY_PET_RAF__);
+      window.__AGY_PET_RAF__ = null;
+    }
+    if (window.__AGY_PET_AC__) {
+      try { window.__AGY_PET_AC__.abort(); } catch {}
+    }
+    window.__AGY_PET_AC__ = new AbortController();
+    const sig = window.__AGY_PET_AC__.signal;
+
+    const petUrl = resolveMediaUrl('user_media/pet_clean.png');
+    if (!petUrl) return;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (sig.aborted) return;
+      const CELL = 224;
+      const DISPLAY = 168;
+      if (img.naturalWidth < CELL * 13 || img.naturalHeight < CELL) return;
+
+      const pet = document.createElement('canvas');
+      pet.id = 'agy-chibi-pet';
+      pet.width = CELL;
+      pet.height = CELL;
+      pet.title = 'Click: tương tác | Double-click: ăn/ngủ | Kéo thả: nhấc bé lên';
+      pet.style.cssText = `position:fixed;left:0;top:0;width:${DISPLAY}px;height:${DISPLAY}px;z-index:99998;cursor:grab;pointer-events:auto;user-select:none;touch-action:none;will-change:transform;filter:drop-shadow(0 6px 14px rgba(0,0,0,0.42));transform-origin:50% 92%;`;
+      (document.body || document.documentElement).appendChild(pet);
+
+      const bubble = document.createElement('div');
+      bubble.id = 'agy-chibi-pet-bubble';
+      bubble.style.cssText = 'position:fixed;left:0;top:0;z-index:99999;padding:5px 11px;border-radius:12px;background:rgba(15,12,28,0.9);color:#f8fafc;font-size:12px;font-weight:600;border:1px solid rgba(192,132,252,0.48);box-shadow:0 4px 12px rgba(0,0,0,0.35);pointer-events:none;opacity:0;transition:opacity 0.18s ease;white-space:nowrap;will-change:transform,opacity;';
+      (document.body || document.documentElement).appendChild(bubble);
+
+      const pctx = pet.getContext('2d');
+      if (!pctx) return;
+
+      // Exact indices in pet_clean.png (13 frames x 224px)
+      // Natural facing: walk1 faces LEFT, walk2 & run face RIGHT
+      const IDX = {
+        idle: 0, wave: 1, walk1: 2, walk2: 3, run: 4,
+        sit: 5, eat: 6, tomato: 7, sleep: 8,
+        jump: 9, pickup: 10, dizzy: 11, cheer: 12
+      };
+
+      const getFloorY = () => Math.max(8, window.innerHeight - DISPLAY - 6);
+      const getMaxX = () => Math.max(16, window.innerWidth - DISPLAY - 16);
+
+      let posX = Math.max(24, window.innerWidth - DISPLAY - 48);
+      let posY = getFloorY();
+      let vy = 0;
+      let dir = -1; // -1 = left, 1 = right
+      let mode = 'wave';
+      let modeStart = performance.now();
+      let modeUntil = performance.now() + 2000;
+      let animStep = 0;
+      let animAcc = 0;
+      let lastDrawnKey = '';
+
+      let pointerDown = false;
+      let isDragging = false;
+      let activePointerId = null;
+      let startClientX = 0;
+      let startClientY = 0;
+      let grabOffX = 0;
+      let grabOffY = 0;
+      let dragVx = 0;
+      let prevDragX = 0;
+      let falling = false;
+      let dropHeight = 0;
+      let landBounceUntil = 0;
+
+      const updateBubblePos = () => {
+        const bw = bubble.offsetWidth || 90;
+        const bx = Math.max(10, Math.min(window.innerWidth - bw - 10, posX + (DISPLAY - bw) / 2));
+        const by = Math.max(10, posY - 14);
+        bubble.style.transform = `translate3d(${bx.toFixed(1)}px, ${by.toFixed(1)}px, 0)`;
+      };
+
+      const say = (txt, ms = 1800) => {
+        bubble.textContent = txt;
+        updateBubblePos();
+        bubble.style.opacity = '1';
+        clearTimeout(bubble._t);
+        bubble._t = setTimeout(() => { bubble.style.opacity = '0'; }, ms);
+      };
+
+      const drawSprite = (name, flipX = false) => {
+        const key = `${name}:${flipX ? 1 : 0}`;
+        if (key === lastDrawnKey) return;
+        lastDrawnKey = key;
+        const idx = IDX[name] ?? 0;
+        pctx.save();
+        pctx.clearRect(0, 0, CELL, CELL);
+        if (flipX) {
+          pctx.translate(CELL, 0);
+          pctx.scale(-1, 1);
+        }
+        pctx.drawImage(img, idx * CELL, 0, CELL, CELL, 0, 0, CELL, CELL);
+        pctx.restore();
+      };
+
+      const setMode = (nextMode, durationMs) => {
+        mode = nextMode;
+        modeStart = performance.now();
+        modeUntil = modeStart + durationMs;
+        animStep = 0;
+        animAcc = 0;
+      };
+
+      const pickNextMode = () => {
+        const r = Math.random();
+        if (r < 0.34) {
+          dir = posX < 120 ? 1 : (posX > getMaxX() - 120 ? -1 : (Math.random() < 0.5 ? -1 : 1));
+          setMode('walk', 2800 + Math.random() * 2800);
+        } else if (r < 0.46) {
+          dir = posX < 180 ? 1 : (posX > getMaxX() - 180 ? -1 : (Math.random() < 0.5 ? -1 : 1));
+          setMode('run', 1700 + Math.random() * 1400);
+        } else if (r < 0.62) {
+          setMode('sit', 3500 + Math.random() * 2000);
+        } else if (r < 0.74) {
+          setMode(Math.random() < 0.55 ? 'eat' : 'tomato', 3200 + Math.random() * 1600);
+        } else if (r < 0.86) {
+          setMode('sleep', 4800 + Math.random() * 2500);
+        } else if (r < 0.94) {
+          setMode('idle', 2400 + Math.random() * 1400);
+        } else {
+          setMode('cheer', 1800);
+        }
+      };
+
+      const onPointerDown = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        pointerDown = true;
+        isDragging = false;
+        falling = false;
+        vy = 0;
+        activePointerId = e.pointerId;
+        startClientX = e.clientX;
+        startClientY = e.clientY;
+        grabOffX = e.clientX - posX;
+        grabOffY = e.clientY - posY;
+        prevDragX = posX;
+        dragVx = 0;
+        try { pet.setPointerCapture(e.pointerId); } catch {}
+      };
+
+      const onPointerMove = (e) => {
+        if (!pointerDown || (activePointerId !== null && e.pointerId !== activePointerId)) return;
+        const dx = e.clientX - startClientX;
+        const dy = e.clientY - startClientY;
+        if (!isDragging && (dx * dx + dy * dy) > 36) {
+          isDragging = true;
+          pet.style.cursor = 'grabbing';
+          setMode('pickup', 60000);
+          drawSprite('pickup', false);
+        }
+        if (isDragging) {
+          const floorY = getFloorY();
+          const nx = Math.max(8, Math.min(getMaxX(), e.clientX - grabOffX));
+          const ny = Math.max(8, Math.min(floorY, e.clientY - grabOffY));
+          dragVx = (nx - prevDragX) * 0.6 + dragVx * 0.4;
+          prevDragX = nx;
+          posX = nx;
+          posY = ny;
+        }
+      };
+
+      const finishPointer = (e) => {
+        if (!pointerDown || (activePointerId !== null && e.pointerId !== activePointerId)) return;
+        try { pet.releasePointerCapture(e.pointerId); } catch {}
+        const wasDragging = isDragging;
+        pointerDown = false;
+        isDragging = false;
+        activePointerId = null;
+        pet.style.cursor = 'grab';
+
+        if (wasDragging) {
+          const floorY = getFloorY();
+          dropHeight = Math.max(0, floorY - posY);
+          if (dropHeight > 4) {
+            falling = true;
+            vy = 0;
+          } else {
+            posY = floorY;
+            setMode('idle', 1800);
+          }
+        } else {
+          // Clean click interaction
+          const reacts = [
+            { f: 'wave', t: 'Chào Sensei! ✨' },
+            { f: 'cheer', t: 'Cố lên nhé! 💪' },
+            { f: 'jump', t: 'Yay! 🌟' },
+            { f: 'tomato', t: 'Ăn cà chua hong? 🍅' },
+            { f: 'eat', t: 'Ngon quá~ 🍅' }
+          ];
+          const pick = reacts[Math.floor(Math.random() * reacts.length)];
+          setMode(pick.f, 2000);
+          say(pick.t);
+        }
+      };
+
+      pet.addEventListener('pointerdown', onPointerDown, { signal: sig });
+      window.addEventListener('pointermove', onPointerMove, { signal: sig });
+      window.addEventListener('pointerup', finishPointer, { signal: sig });
+      window.addEventListener('pointercancel', finishPointer, { signal: sig });
+
+      pet.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        if (mode === 'sleep') {
+          setMode('jump', 1600);
+          say('Dậy rồi nè! ☀️');
+        } else {
+          setMode('sleep', 6000);
+          say('Ngủ một chút nha... Zzz');
+        }
+      }, { signal: sig });
+
+      window.addEventListener('resize', () => {
+        posX = Math.max(8, Math.min(getMaxX(), posX));
+        if (!isDragging && !falling) posY = getFloorY();
+      }, { signal: sig });
+
+      drawSprite('wave', false);
+      let lastTs = performance.now();
+      let lastDrawTs = 0;
+      let lastTransform = '';
+
+      const loop = (now) => {
+        if (sig.aborted || !document.body.contains(pet)) return;
+        const activeMove = isDragging || falling || mode === 'walk' || mode === 'run' || mode === 'jump' || now < landBounceUntil;
+        const minInterval = activeMove ? 45 : 120; // ~22fps khi di chuyển, ~8fps khi ngủ/ngồi để tiết kiệm CPU/GPU tối đa
+        if (lastDrawTs && (now - lastDrawTs) < minInterval) {
+          window.__AGY_PET_RAF__ = requestAnimationFrame(loop);
+          return;
+        }
+        lastDrawTs = now;
+        const dt = Math.min(0.12, Math.max(0.001, (now - lastTs) / 1000));
+        lastTs = now;
+
+        if (!document.hidden) {
+          const floorY = getFloorY();
+          let bobY = 0;
+          let rotDeg = 0;
+          let scaleX = 1;
+          let scaleY = 1;
+
+          if (isDragging) {
+            drawSprite('pickup', false);
+            rotDeg = Math.max(-14, Math.min(14, dragVx * 0.9));
+            dragVx *= 0.85;
+          } else if (falling) {
+            vy += 2100 * dt;
+            posY += vy * dt;
+            drawSprite('pickup', false);
+            if (posY >= floorY) {
+              posY = floorY;
+              vy = 0;
+              falling = false;
+              landBounceUntil = now + 220;
+              if (dropHeight > 90) {
+                setMode('dizzy', 2000);
+                say('Chóng mặt quá~ 💫');
+              } else {
+                setMode('idle', 1600);
+              }
+            }
+          } else {
+            posY = floorY;
+            if (now > modeUntil) pickNextMode();
+            const elapsed = (now - modeStart) / 1000;
+
+            if (mode === 'walk') {
+              const speed = 78;
+              posX += dir * speed * dt;
+              if (posX <= 16) { posX = 16; dir = 1; }
+              if (posX >= getMaxX()) { posX = getMaxX(); dir = -1; }
+              animAcc += dt;
+              if (animAcc >= 0.24) { animAcc = 0; animStep = 1 - animStep; }
+              if (dir > 0) {
+                drawSprite(animStep ? 'walk2' : 'walk1', animStep === 0);
+              } else {
+                drawSprite(animStep ? 'walk1' : 'walk2', animStep === 0);
+              }
+              bobY = -Math.abs(Math.sin(elapsed * 8.5)) * 4.5;
+            } else if (mode === 'run') {
+              const speed = 165;
+              posX += dir * speed * dt;
+              if (posX <= 16) { posX = 16; dir = 1; }
+              if (posX >= getMaxX()) { posX = getMaxX(); dir = -1; }
+              animAcc += dt;
+              if (animAcc >= 0.16) { animAcc = 0; animStep = 1 - animStep; }
+              if (dir > 0) {
+                drawSprite(animStep ? 'run' : 'walk2', false);
+              } else {
+                drawSprite(animStep ? 'run' : 'walk1', animStep === 1);
+              }
+              bobY = -Math.abs(Math.sin(elapsed * 13.5)) * 7.5;
+              rotDeg = dir * 3.5;
+            } else if (mode === 'jump') {
+              drawSprite('jump', false);
+              const p = Math.min(1, elapsed / 0.55);
+              bobY = -Math.sin(p * Math.PI) * 26;
+            } else if (mode === 'cheer') {
+              drawSprite('cheer', false);
+              bobY = -Math.abs(Math.sin(elapsed * 7)) * 10;
+            } else if (mode === 'dizzy') {
+              drawSprite('dizzy', false);
+              rotDeg = Math.sin(elapsed * 11) * 4.5;
+            } else if (mode === 'eat') {
+              drawSprite('eat', false);
+              scaleY = 1 + Math.sin(elapsed * 9) * 0.025;
+              scaleX = 1 - Math.sin(elapsed * 9) * 0.015;
+            } else if (mode === 'sleep') {
+              drawSprite('sleep', false);
+              scaleY = 1 + Math.sin(elapsed * 2.2) * 0.02;
+            } else {
+              drawSprite(mode, false);
+              scaleY = 1 + Math.sin(elapsed * 3.2) * 0.015;
+            }
+
+            if (now < landBounceUntil) {
+              const lp = (landBounceUntil - now) / 220;
+              scaleX *= 1 + Math.sin(lp * Math.PI) * 0.12;
+              scaleY *= 1 - Math.sin(lp * Math.PI) * 0.12;
+            }
+          }
+
+          const nextTf = `translate3d(${posX.toFixed(1)}px, ${(posY + bobY).toFixed(1)}px, 0) rotate(${rotDeg.toFixed(1)}deg) scale(${scaleX.toFixed(3)}, ${scaleY.toFixed(3)})`;
+          if (nextTf !== lastTransform) {
+            lastTransform = nextTf;
+            pet.style.transform = nextTf;
+          }
+          if (bubble.style.opacity === '1') updateBubblePos();
+        }
+        window.__AGY_PET_RAF__ = requestAnimationFrame(loop);
+      };
+      window.__AGY_PET_RAF__ = requestAnimationFrame(loop);
+    };
+    img.src = petUrl;
+  }
+
+  // Chibi pet disabled per user preference (also removes stale nodes and stops RAF loop).
+  if (window.__AGY_PET_RAF__) {
+    cancelAnimationFrame(window.__AGY_PET_RAF__);
+    window.__AGY_PET_RAF__ = 0;
+  }
+  const stalePet = document.getElementById('agy-chibi-pet');
+  if (stalePet) stalePet.remove();
+  const stalePetBubble = document.getElementById('agy-chibi-pet-bubble');
+  if (stalePetBubble) stalePetBubble.remove();
   tick(true);
+  loadLazyModule('gemini_web_composer').catch(() => {});
 
   return 'Antigravity Custom Theme Engine Ready!';
 })();

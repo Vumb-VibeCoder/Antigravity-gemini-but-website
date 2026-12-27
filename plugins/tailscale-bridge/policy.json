@@ -1,0 +1,27 @@
+{
+  "mode": "always-proceed",
+  "commandAllowlist": [
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "node --check",
+    "cargo check",
+    "cargo test",
+    "npm test"
+  ],
+  "commandDenylist": [
+    "\\breg\\s+(add|delete)\\b",
+    "\\bformat\\s+[a-z]:",
+    "\\brm\\s+-rf\\s+/",
+    "\\bRemove-Item\\b.*C:\\\\Windows",
+    "\\bRemove-Item\\b.*Program Files",
+    "app\\.asar",
+    "\\bshutdown\\b",
+    "\\bStop-Computer\\b",
+    "\\bdiskpart\\b"
+  ],
+  "domainDenylist": [],
+  "domainAllowlist": [],
+  "approvalTimeoutSec": 90
+}

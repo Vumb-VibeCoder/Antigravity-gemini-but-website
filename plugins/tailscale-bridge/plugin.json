@@ -1,0 +1,13 @@
+{
+  "name": "tailscale-bridge",
+  "displayName": "Tailscale Bridge",
+  "version": "1.0.0",
+  "description": "Manage Local Bridge and expose Tailscale HTTPS (serve/funnel) directly inside Antigravity for external MCP clients and remote messages.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Tailscale Bridge control panel",
+    "Check current Tailscale status and connection URL",
+    "Show recent incoming messages from Tailscale Bridge"
+  ],
+  "keywords": ["tailscale", "bridge", "remote", "mcp-app", "tunnel"]
+}

@@ -19,3 +19,15 @@ __pycache__/
 node_modules/
 .DS_Store
 Thumbs.db
+
+# Tailscale Bridge plugin runtime / secrets (never commit)
+plugins/tailscale-bridge/chrome-profile/
+plugins/tailscale-bridge/checkpoints/
+plugins/tailscale-bridge/generated_images/
+plugins/tailscale-bridge/screenshots/
+plugins/tailscale-bridge/state.json
+plugins/tailscale-bridge/chat_history.json
+plugins/tailscale-bridge/hook_sync_state.json
+plugins/tailscale-bridge/runtime_env.json
+plugins/tailscale-bridge/schedules.json
+plugins/tailscale-bridge/http.log
