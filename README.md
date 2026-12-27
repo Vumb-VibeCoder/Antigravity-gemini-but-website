@@ -12,9 +12,9 @@ Use **Gemini Website** directly inside the **Antigravity** chat flow — complet
 
 ### Gemini Web Composer in Action
 
-> **Watch the full MP4 walkthrough:** [**docs/gemini-web-demo.mp4**](docs/gemini-web-demo.mp4) ([Direct Raw MP4](https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website/raw/main/docs/gemini-web-demo.mp4))
+https://github.com/user-attachments/assets/fcb6a45e-6afc-42b4-9159-af97243196b0
 
-https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website/raw/main/docs/gemini-web-demo.mp4
+*(Fallback copy also stored in [`docs/gemini-web-demo.mp4`](docs/gemini-web-demo.mp4).)*
 
 ### Theme Engine Preview (Tawa Rust Edition)
 
