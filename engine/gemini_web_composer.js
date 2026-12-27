@@ -5035,7 +5035,11 @@
                 } else if (err && err.isHttpError) {
                     turn.error = err.message || `Local Bridge error (HTTP ${err.status || "?"}).`;
                 } else {
-                    turn.error = "Unable to connect to Local Bridge (127.0.0.1:8788).";
+                    const msg = String((err && err.message) || err || "");
+                    const isNet = !msg || /failed to fetch|networkerror|load failed|connection|econnrefused|fetch/i.test(msg);
+                    turn.error = isNet
+                        ? "Unable to connect to Local Bridge (127.0.0.1:8788)."
+                        : `Gemini Web client error: ${msg}`;
                 }
             }
         } finally {
