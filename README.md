@@ -3,7 +3,7 @@
 Use **Gemini Website** directly inside the **Antigravity** chat flow — complete with agentic tool execution, live plan checklists, inline diff previews, `@mention` workspace context, file attachments, automatic 2-way conversation context sync, a **Tailscale HTTPS Bridge** MCP App, and the lightweight **Tawa Rust Edition** custom theme engine underneath — all without modifying Antigravity's core `app.asar`.
 
 > **Credits & Upstream Base (MIT License)**
-> - **This Mod (Gemini Web Composer + Tailscale Bridge Plugin):** Copyright (c) 2026 **Vumb-VibeCoder** (MIT License).
+> - **This Mod (Gemini Web Composer + Tailscale Bridge Plugin):** Copyright (c) 2026 **Asa** (MIT License).
 > - **Original Base Mod (Theme Engine & Tawa Rust Edition):** Built on top of [furinamikuvn/antigravity-custom-theme-mod](https://github.com/furinamikuvn/antigravity-custom-theme-mod) by **furinamikuvn (Nukumizu)** (MIT License), originally derived from [giakiet22102006/antigravity-custom-theme-skill](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT License).
 
 ---
