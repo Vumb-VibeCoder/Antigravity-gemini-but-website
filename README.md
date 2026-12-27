@@ -1,204 +1,178 @@
-# Antigravity Custom Theme Mod — Tawa Rust Edition
+# Antigravity — Gemini Web Composer & Tailscale Bridge Mod
 
-Trình tùy biến giao diện nền động, màn hình khởi động và hiệu ứng kính mờ dựng sẵn cho **Antigravity** mà không can thiệp vào tệp cài đặt gốc (`app.asar`) của ứng dụng. Phiên bản **Tawa Rust Edition** thay thế hoàn toàn daemon Node.js, trình đóng gói Python và script VBS bằng hai tệp thực thi native (`agy-theme.exe` và `agy-theme-daemon.exe`) dùng bộ nhớ thấp và nạp tài nguyên theo nhu cầu (**Lazy HTTP**).
+Use **Gemini Website** directly inside the **Antigravity** chat flow — complete with agentic tool execution, live plan checklists, inline diff previews, `@mention` workspace context, file attachments, automatic 2-way conversation context sync, a **Tailscale HTTPS Bridge** MCP App, and the lightweight **Tawa Rust Edition** custom theme engine underneath — all without modifying Antigravity's core `app.asar`.
 
-![Minh họa giao diện Antigravity Custom Theme](docs/demo.webp)
-
-> Mã nguồn này được phát triển và mở rộng dựa trên:
-> - [antigravity-custom-theme-mod](https://github.com/furinamikuvn/antigravity-custom-theme-mod) của **furinamikuvn (Nukumizu)** (giấy phép **MIT**) — nền tảng **Tawa Rust Edition** (Rust CDP daemon, HTTP Media Server, Lazy HTTP & Theme Engine).
-> - [antigravity-custom-theme-skill](https://github.com/giakiet22102006/antigravity-custom-theme-skill) của **giakiet22102006** (giấy phép **MIT**) — dự án nền tảng ban đầu.
+> **Credits & Upstream Base (MIT License)**
+> - **This Mod (Gemini Web Composer + Tailscale Bridge Plugin):** Copyright (c) 2026 **Vumb-VibeCoder** (MIT License).
+> - **Original Base Mod (Theme Engine & Tawa Rust Edition):** Built on top of [furinamikuvn/antigravity-custom-theme-mod](https://github.com/furinamikuvn/antigravity-custom-theme-mod) by **furinamikuvn (Nukumizu)** (MIT License), originally derived from [giakiet22102006/antigravity-custom-theme-skill](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT License).
 
 ---
 
-## Giới thiệu kiến trúc
+## Demo
 
-Hệ thống vận hành theo mô hình hai lớp tách biệt nhằm giữ ổn định khi Antigravity cập nhật phiên bản mới:
+### Gemini Web Composer in Action
 
-1. **Daemon nền & HTTP Media Server Rust (`src/daemon.rs`, `src/media.rs`, `agy-theme-daemon.exe`):**
-   - Biên dịch với `windows_subsystem = "windows"` nên chạy ngầm không cửa sổ console, không cần `Node.js`, `Python` hay `wscript.exe`.
-   - Tự động dò tệp `DevToolsActivePort` của Antigravity, chỉ gắn vào các trang giao diện hợp lệ (`https://127.0.0.1:*`, `workbench`, `launchpad`) và bỏ qua hoàn toàn dev server cục bộ (`http://127.0.0.1:*`).
-   - Bật `Page.setBypassCSP({ enabled: true })`, bỏ `Runtime.enable` để giảm giữ tham chiếu heap V8, dọn `Page.removeScriptToEvaluateOnNewDocument` cũ trước khi nạp lại.
-   - Mở HTTP Media Server cục bộ bằng `std::net::TcpListener` trên `127.0.0.1:47821` (hoặc `AGY_MEDIA_PORT`) phục vụ `/assets/*` và `/user_media/*` theo luồng 64 KiB, hỗ trợ `Range 206` cho video, `Cache-Control: public, max-age=86400`, `/user_media_list`, `POST /upload` (băm MD5 theo luồng 64 KiB chống trùng) và `POST /delete_media`.
-   - Theo dõi `dist/theme_payload.js` theo cặp `(modified, len)` để hot-reload đúng lúc, lưu thiết lập qua `Runtime.addBinding` (`agySaveThemeConfig`) bằng ghi file atomic vào `theme_config.json` và đồng bộ delta (`skipSave: true`) giữa các cửa sổ.
+> **Watch the full MP4 walkthrough:** [**docs/gemini-web-demo.mp4**](docs/gemini-web-demo.mp4) ([Direct Raw MP4](https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website/raw/main/docs/gemini-web-demo.mp4))
 
-2. **Bộ máy giao diện runtime (`engine/core.js`) & Trình đóng gói Lazy HTTP (`src/builder.rs`):**
-   - `agy-theme.exe build` trộn `themes/themes.json` + `engine/core.js` thành `dist/theme_payload.js` gọn nhẹ (**278.6 KB**): chỉ nhúng nội tuyến các SVG nhỏ và 3 subset phông Mali WOFF2; toàn bộ ảnh nền, video MP4, starfield, icon và voice được giữ làm đường dẫn tương đối để tải theo nhu cầu qua HTTP Media Server.
-   - `engine/core.js` duy trì **0 `:has()`** toàn cục và **0 live `backdrop-filter: blur(...)`** toàn cục, dùng `ResizeObserver` thay cho polling trong `tick()`, dùng `blob:` URL kèm LRU revoke, tạm dừng `<video>` khi `document.hidden`, và pre-bake lớp kính mờ trên canvas offscreen (`syncPrebakedGlass`).
+https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website/raw/main/docs/gemini-web-demo.mp4
+
+### Theme Engine Preview (Tawa Rust Edition)
+
+![Antigravity Custom Theme Preview](docs/demo.webp)
 
 ---
 
-## Tính năng chính
+## Key Features
 
-- **Chế độ nền Ảnh tĩnh và Video động tách biệt:** Quản lý riêng danh sách ảnh tĩnh và video đã tải lên; tự động lưu lịch sử mỗi khi chọn tệp mới, hỗ trợ xem trước và xóa trực tiếp từng mục khỏi ổ cứng.
-- **Preset mặc định đi kèm:** Bao gồm `Gemini-chan Live` (`themes/assets/wallpapergeminichan.mp4`), `Furina Live` (`themes/assets/furina-bg.mp4`), `WLOP Cosmic` và `Midnight Obsidian`.
-- **Hiệu ứng vẽ nét và loang màu (Sketch Reveal):** Trích xuất đường nét trực tiếp từ khung hình video hoặc ảnh nền hiện tại qua thuật toán biên cạnh đa kênh màu kết hợp làm mượt đường cong.
-- **Màn hình khởi động (Boot HUD):** Giao diện khởi động Starfield kèm 4 đoạn voice Arisu-Tawa, có thể bật/tắt hoặc phát lại từ bảng cài đặt.
-- **Câu chào tùy chỉnh (Custom Greeting):** Cho phép tự soạn danh sách câu chào ngẫu nhiên hiển thị trên màn hình hội thoại trống bằng bộ phông chữ viết tay Mali đóng gói ngoại tuyến.
-- **Âm thanh báo hoàn thành tác vụ (Task Voice):** Hỗ trợ nạp nhiều tệp âm thanh (`.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac`), phát ngẫu nhiên khi tác vụ kết thúc và giải phóng đối tượng âm thanh ngay sau khi phát xong.
-- **Tùy biến khung chat và ảnh đại diện:** Thay đổi khung nhập liệu, bong bóng tin nhắn, ảnh đại diện User/Agent (tự nén WebP), độ tối nền và độ mờ kính.
-- **Gemini Web Composer & Tailscale Bridge Plugin (Tích hợp sẵn):** Trò chuyện trực tiếp với Gemini Website ngay trong luồng chat Antigravity qua Chrome CDP ẩn, tự đồng bộ ngữ cảnh ngược vào Antigravity bằng `PreInvocation` hook (`sync_context_hook.mjs`), kèm MCP App quản lý Local Bridge và Tailscale HTTPS (`serve`/`funnel`).
+### 1. Gemini Web Composer (`engine/gemini_web_composer.js`)
+- **Native-feel inline chat:** Toggle Gemini Website mode right from Antigravity's composer and interleave Gemini Web turns seamlessly inside your current Antigravity conversation.
+- **Rich workspace context:** Attach images/files, `@mention` workspace files and folders, pick models, and render full Markdown + syntax-highlighted code blocks.
+- **Agentic UI inside the thread:** Live step/plan checklist (`gw-plan-box`), inline diff viewer (`gw-diff`), inline command cards (`gw-inline-cmd`), approval/prompt dock (`gw-prompt-dock`), safe per-turn Stop handling, conversation preservation on toggle, and dual-layer persistence (`localStorage` with `QuotaExceededError` fallback + Local Bridge disk history).
+
+### 2. Tailscale Bridge Plugin & 41 Agent Tools (`plugins/tailscale-bridge/`)
+- **11 MCP Tools + Built-in MCP App UI (`aux_pane`):**
+  - Bridge & Tunnel: `open_tailscale_bridge`, `tailscale_status`, `tailscale_bridge_toggle`, `tailscale_expose` (`serve` / `funnel`), `tailscale_get_messages`, `tailscale_clear_messages`, `tailscale_rotate_token`.
+  - Hidden Chrome CDP control: `gemini_web_launch`, `gemini_web_chat`, `gemini_web_new`, `gemini_web_close`.
+- **41 Internal Agent Tools for Gemini Web:**
+  - **Files & Code:** `list_dir`, `read_file`, `write_file`, `edit_file`, `multi_edit_file`, `find_files`, `search_text`, `code_intel`, `get_diagnostics`, `git_status_diff`, `revert_hunk`.
+  - **Terminal & Background Tasks:** `run_command`, `terminal_session`, `start_background_task`, `manage_background_task`, `read_log_tail`.
+  - **Antigravity Integration:** `agy_read_current_chat`, `agy_create_conversation`, `agy_list_conversations`, `agy_get_conversation`, `agy_send_message`, `get_ide_context`, `antigravity_status`, `send_message`, `update_status`, `update_plan`, `ask_question`, `request_plan_approval`.
+  - **Orchestration, Safety & Media:** `start_subagent`, `list_checkpoints`, `revert_checkpoint`, `manage_policy`, `manage_hooks`, `manage_schedules`, `manage_artifacts`, `list_skills`, `read_skill`, `read_rules`, `browser_action`, `search_web`, `web_fetch`, `generate_image`.
+- **2-Way Context Sync Hook (`sync_context_hook.mjs`):**
+  - Runs as an Antigravity `PreInvocation` hook to automatically inject recent Gemini Website turns into Antigravity's context within the same conversation.
+
+### 3. Tawa Rust Edition Theme Engine (`src/`, `engine/core.js`)
+- **Ultra-light native Rust daemon (~1.6 MB RAM):** No Node/Python required for the theme engine itself; serves `/assets/*`, `/user_media/*` (with HTTP `Range 206` video streaming & 64 KiB streaming MD5 deduplication), and lazy JS modules (`/engine/*`) over `127.0.0.1:47821`.
+- **Zero-jank UI:** `0` global `:has()` selectors, `0` live `backdrop-filter: blur()`, static & live video wallpaper modes, Sketch Reveal, Boot HUD, Custom Greeting, Task Voice, and custom avatars.
 
 ---
 
-## Yêu cầu hệ thống
+## Prerequisites & Download Links
 
-- **Antigravity** đang hoạt động với cổng gỡ lỗi CDP (`DevToolsActivePort`; lệnh `install` tự động gắn cờ `--remote-debugging-port=0` vào shortcut nếu thiếu).
-- **Để chạy trực tiếp Theme Engine trên Windows / macOS / Linux:** Chỉ cần binary trong `target/release/` (`agy-theme.exe` + `agy-theme-daemon.exe`) — **không cần Node.js hay Python khi vận hành**.
-- **Nếu dùng thêm mô-đun Gemini Web Composer + Tailscale Bridge:** Cần **Node.js 18+** (chạy `plugins/tailscale-bridge/bin/server.mjs` và `sync_context_hook.mjs`) và **Google Chrome** (cho phiên Gemini Web ẩn).
-- **Chỉ cần Rust toolchain (`cargo` / `rustc`) khi tự biên dịch lại từ mã nguồn.**
+| Dependency | Required For | Download Link |
+| :--- | :--- | :--- |
+| **Antigravity** | Core host application | Installed on your machine |
+| **Node.js (v18+ LTS)** | Tailscale Bridge server, MCP tools & `PreInvocation` hook | [Download Node.js](https://nodejs.org/en/download) |
+| **Google Chrome** | Hidden CDP browser session for Gemini Website | [Download Google Chrome](https://www.google.com/chrome/) |
+| **Tailscale** *(Optional)* | Remote HTTPS access via `tailscale serve` / `tailscale funnel` | [Download Tailscale](https://tailscale.com/download) |
+| **Rust Toolchain (`cargo`)** | Building `agy-theme.exe` & `agy-theme-daemon.exe` from source | [Install Rust (`rustup`)](https://rustup.rs/) |
+| **Git** | Cloning the repository | [Download Git](https://git-scm.com/downloads) |
 
 ---
 
-## Hướng dẫn cài đặt và sử dụng
+## Step-by-Step Installation & Usage (Windows)
 
-### Cách nhanh nhất trên Windows: Launcher tương tác
-
-Chạy trực tiếp tệp **`agy-theme.bat`** ở thư mục gốc (hoặc gọi từ PowerShell):
+### Step 1: Clone the Repository
 
 ```powershell
-.\agy-theme.bat install
+git clone https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website.git
+cd Antigravity-gemini-but-website
 ```
 
-Nếu chưa có binary trong `target/release/`, `agy-theme.bat` sẽ tự chạy `cargo build --release` ở lần đầu rồi mở menu hoặc thực thi lệnh tương ứng.
-
-### Cài đặt qua script / CLI trực tiếp
-
-1. **Biên dịch bản Release (nếu tự build từ mã nguồn):**
+### Step 2: Build the Rust Theme Engine & Lazy HTTP Payload
 
 ```powershell
 cargo build --release
-```
-
-2. **Đóng gói `dist/theme_payload.js` (Lazy HTTP):**
-
-```powershell
 .\target\release\agy-theme.exe build
 ```
 
-3. **Cài đặt tự khởi động và bật daemon nền:**
+*(Optional: run `.\scripts\install-win.ps1` if you also want the theme daemon registered to auto-start on Windows login and auto-add `--remote-debugging-port=0` to your Antigravity shortcut.)*
 
-- **Trên Windows (PowerShell):**
+### Step 3: Install the Tailscale Bridge Plugin, MCP Config & Context Sync Hook
 
-```powershell
-powershell -ExecutionPolicy Bypass -File ".\scripts\install-win.ps1"
-```
-
-Lệnh trên gọi `agy-theme.exe install`: gắn cờ `--remote-debugging-port=0` vào shortcut Antigravity nếu thiếu, đăng ký Windows Scheduled Task `AntigravityCustomTheme` (chạy `agy-theme-daemon.exe` khi đăng nhập, có fallback Startup `.lnk` nếu thiếu quyền), đồng thời dọn `silent-start.vbs` cũ.
-
-- **Trên macOS / Linux (Bash):**
-
-```bash
-bash scripts/install-unix.sh
-```
-
-Hỗ trợ `install` (LaunchAgent trên macOS / `systemd --user` trên Linux), `--foreground`, `stop`, `status` và `uninstall`.
-
-4. **Kiểm tra trạng thái daemon, RAM và live CDP:**
-
-```powershell
-.\target\release\agy-theme.exe status
-.\target\release\agy-theme.exe verify
-.\target\release\agy-theme.exe themes
-```
-
-Kết quả đạt yêu cầu của `verify` sẽ báo `PASS` kèm `themeActive: true`, `hasSelectorCount: 0`, `hasLiveBlurRule: false`, `settingsTriggerPresent: true` và `composerPresent: true`. Để mở bảng tùy chỉnh trong Antigravity, bấm mục **Custom theme** ở thanh bên trái.
-
-### Cài đặt & đồng bộ Gemini Web + Tailscale Bridge Plugin (Windows)
-
-1. **Cài plugin, `mcp_config.json` và tự đăng ký `PreInvocation` hook vào `%USERPROFILE%\.gemini\config\`:**
+Run the sync script to copy all clean plugin source files (including `mcp_config.json`) into `%USERPROFILE%\.gemini\config\plugins\tailscale-bridge\` and automatically register the `gemini-web-context-sync` `PreInvocation` hook in `%USERPROFILE%\.gemini\config\hooks.json`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ".\scripts\sync_plugin.ps1" -Direction ToLocal
 ```
 
-*(Thêm `-SkipHook` nếu không muốn ghi `gemini-web-context-sync` vào `%USERPROFILE%\.gemini\config\hooks.json`. Khi phát triển trên máy và muốn đồng bộ ngược mã nguồn sạch về repo, chạy lại script với `-Direction ToRepo`.)*
+> **Tip:** Pass `-SkipHook` if you do not want to register the `PreInvocation` context sync hook. If you edit plugin files locally and want to sync clean sources back into the repo, run `-Direction ToRepo`.
 
-2. **Khởi chạy nhanh toàn bộ (Theme Daemon + Local Bridge + Antigravity CDP):**
+### Step 4: Launch Everything Together
+
+Double-click or run **`start-antigravity-mod.bat`** from the repository root:
 
 ```powershell
 .\start-antigravity-mod.bat
 ```
 
+This starts:
+1. `target\release\agy-theme-daemon.exe` (Rust Theme Engine + Lazy HTTP module loader)
+2. `node "%USERPROFILE%\.gemini\config\plugins\tailscale-bridge\bin\server.mjs" --daemon` (Local Bridge & Gemini Web backend on `127.0.0.1:8788`)
+3. `Antigravity.exe --remote-debugging-port=0`
+
+### Step 5: Sign In to Gemini Website (First-Time Setup)
+
+1. Inside Antigravity, toggle the **Gemini Web** switch in the chat composer (or open the **Tailscale Bridge** panel via the `open_tailscale_bridge` MCP tool and click **Show Chrome**).
+2. Sign in to your Google account at `https://gemini.google.com` once in the dedicated Chrome profile (`chrome-profile/`).
+3. After signing in, Chrome stays hidden in the background and you can chat directly inside Antigravity's composer.
+
+### Step 6: Optional — Enable Tailscale Remote Access (`serve` / `funnel`)
+
+1. Install and sign in to **[Tailscale](https://tailscale.com/download)**.
+2. Open the **Tailscale Bridge** MCP App panel inside Antigravity (`open_tailscale_bridge`).
+3. Toggle **Local Bridge**, **Tailscale Serve** (private tailnet HTTPS), or **Tailscale Funnel** (public HTTPS) and copy your Bearer token for external MCP clients.
+
+### Step 7: Verify Health & Status
+
+```powershell
+.\target\release\agy-theme.exe status
+.\target\release\agy-theme.exe verify
+```
+
+A healthy installation reports `PASS` with `themeActive: true`, `hasSelectorCount: 0`, `hasLiveBlurRule: false`, `settingsTriggerPresent: true`, and `composerPresent: true`.
+
 ---
 
-## Gỡ cài đặt
+## Uninstall
 
-Để dừng daemon nền, gỡ Scheduled Task / LaunchAgent / systemd service và khôi phục giao diện mặc định trên các cửa sổ Antigravity đang mở:
+To stop the background theme daemon, remove startup entries, and restore Antigravity's default UI:
 
 ```powershell
 .\target\release\agy-theme.exe uninstall
 ```
 
----
-
-## Đối chứng hiệu năng thực tế (Node/Python cũ vs Tawa Rust Edition)
-
-Số liệu đo trực tiếp trên cùng máy Windows và cửa sổ Antigravity thật (CDP port `53262`):
-
-| Hạng mục đo | Trước nâng cấp (Node/Python) | Sau nâng cấp (Tawa Rust Edition) | Mức cải thiện |
-| :--- | :--- | :--- | :--- |
-| **Working Set RAM daemon** | `63.06 MB` (P0: `60.71 MB`) | **`1.62 – 1.64 MB`** | Giảm **~38.5×** |
-| **Private Memory daemon** | `86.42 MB` (P0: `80.68 MB`) | **`0.95 – 1.34 MB`** | Giảm **~64.5× – 90.9×** |
-| **`dist/theme_payload.js`** | `1,786,039 bytes` (`1,744.2 KB`) | **`285,252 bytes` (`278.6 KB`)** | Giảm **6.26×** |
-| **Thời gian build payload** | Python script + Pillow | **`1 ms`** (`agy-theme.exe build`) | Tức thì |
-| **`<style>` active (`styleBytes`)** | `53,020 bytes` | **`22,610 bytes`** | Giảm **57.4%** |
-| **CSS `:has()` toàn cục** | `7` rules | **`0`** (`hasSelectorCount: 0`) | Loại bỏ **100%** |
-| **Live `backdrop-filter: blur()`** | `1` (`blur(10px)` ở modal) | **`0`** (`hasLiveBlurRule: false`) | Loại bỏ **100%** |
-| **Nút sidebar `Custom theme`** | `settingsTriggerPresent: false` | **`settingsTriggerPresent: true`** | Khắc phục 100% |
-| **Dung lượng `themes/user_media/`** | `16` file (6 MP4 trùng MD5) | **`10` file** (thu hồi `48.58 MB`) | `0` bản trùng |
+To also remove the Tailscale Bridge plugin and hook, delete `%USERPROFILE%\.gemini\config\plugins\tailscale-bridge\` and remove the `gemini-web-context-sync` entry from `%USERPROFILE%\.gemini\config\hooks.json`.
 
 ---
 
-## Cấu trúc thư mục
+## Repository Structure
 
 ```text
 .
 ├── src/
-│   ├── lib.rs                 # Thư viện agy_theme và UTC timestamp helper
-│   ├── main.rs                # CLI agy-theme (build, daemon, start, stop, status, install, uninstall, verify, themes)
-│   ├── bin/daemon.rs          # Binary chạy ngầm không cửa sổ agy-theme-daemon
-│   ├── builder.rs             # Trình đóng gói Lazy HTTP payload (themes.json + core.js -> dist/theme_payload.js)
-│   ├── media.rs               # HTTP Media Server thuần std::net (Range 206, upload MD5 64 KiB, delete_media)
-│   ├── daemon.rs              # Vòng lặp quản lý CDP sessions, watch file theo (mtime, size), delta sync
-│   ├── cdp.rs                 # HTTP /json, filter target Antigravity, evaluate_once, verify_live
-│   ├── ws.rs                  # RFC 6455 WebSocket client thuần Rust (SHA-1 + masked frame 8 KiB)
-│   ├── config.rs              # Đọc/ghép atomic theme_config.json và xoay vòng daemon.log
-│   ├── installer.rs           # Cài/gỡ Task Scheduler, shortcut CDP flag, LaunchAgent / systemd
-│   ├── md5.rs                 # RFC 1321 MD5 thuần Rust đọc luồng 64 KiB
-│   ├── paths.rs               # Tự dò root, DevToolsActivePort và sibling binaries
-│   └── sys.rs                 # Win32 / Unix PID, memory stats, working-set trim, detached spawn
-├── tests/
-│   └── integration_tests.rs   # 6 integration test CLI, Lazy HTTP builder, HTTP Range/upload/delete, CDP, config/MD5
+│   ├── main.rs                  # CLI: build, daemon, start, stop, status, install, uninstall, verify, themes
+│   ├── bin/daemon.rs            # Windowless background daemon (agy-theme-daemon.exe)
+│   ├── builder.rs               # Lazy HTTP payload builder (themes.json + core.js + lazy modules)
+│   ├── media.rs                 # Pure-Rust HTTP Media Server (Range 206, 64 KiB MD5 upload, /engine/*)
+│   ├── daemon.rs / cdp.rs       # CDP session manager, target filter, atomic config sync
+│   └── ws.rs / md5.rs / sys.rs  # Pure-Rust RFC 6455 WebSocket, RFC 1321 MD5, OS helpers
 ├── engine/
-│   ├── core.js                # Mã nguồn giao diện runtime (0 :has(), 0 live blur, Boot HUD, Sketch Reveal, Modal)
-│   ├── gemini_web_composer.js # Lazy module tích hợp Gemini Website trực tiếp vào khung chat Antigravity
-│   └── mcp_popup.js           # Tiện ích popup gửi lệnh Local Bridge (tùy chọn)
+│   ├── core.js                  # Runtime theme engine (0 :has(), 0 live blur, Boot HUD, Sketch Reveal)
+│   ├── gemini_web_composer.js   # Lazy module embedding Gemini Website directly into Antigravity's chat
+│   └── mcp_popup.js             # Optional standalone Local Bridge sender popup
 ├── plugins/
-│   └── tailscale-bridge/      # Plugin MCP App + Local Bridge + Chrome CDP + hook đồng bộ ngữ cảnh
+│   └── tailscale-bridge/        # MCP App server, 41 agent tools, hidden Chrome CDP, PreInvocation hook
 ├── scripts/
-│   ├── install-win.ps1        # Wrapper PowerShell gọi target/release/agy-theme.exe install
-│   ├── install-unix.sh        # Wrapper Bash cho macOS / Linux
-│   └── sync_plugin.ps1        # Đồng bộ 2 chiều (ToLocal/ToRepo) plugin Tailscale Bridge & cài PreInvocation hook
-├── themes/
-│   ├── themes.json            # Khai báo 4 preset giao diện mặc định
-│   ├── assets/                # Video, poster, phông chữ Mali WOFF2 và âm thanh mặc định
-│   └── user_media/            # Tệp người dùng tải lên
+│   ├── sync_plugin.ps1          # 2-way plugin sync (ToLocal / ToRepo) & PreInvocation hook installer
+│   ├── install-win.ps1          # Windows Task Scheduler / shortcut installer wrapper
+│   └── install-unix.sh          # macOS / Linux LaunchAgent & systemd wrapper
 ├── docs/
-│   └── demo.webp              # Ảnh động minh họa giao diện cho README
-├── references/
-│   └── theme-schema.md        # Tài liệu cấu trúc dữ liệu themes.json
-├── agy-theme.bat              # Trình khởi chạy & menu CLI nhanh trên Windows
-├── start-antigravity-mod.bat  # Khởi chạy nhanh Daemon + Tailscale Bridge + Antigravity (--remote-debugging-port=0)
-├── Cargo.toml                 # Khai báo crate agy-theme & cấu hình release LTO/opt-level="s"
-├── SKILL.md                   # Đặc tả cấu trúc Skill
-└── LICENSE                    # Giấy phép MIT
+│   ├── gemini-web-demo.mp4      # Gemini Web Composer walkthrough video
+│   └── demo.webp                # Theme Engine animated preview
+├── themes/                      # Default presets, assets, and user media directory
+├── start-antigravity-mod.bat    # One-click launcher (Theme Daemon + Tailscale Bridge + Antigravity CDP)
+├── agy-theme.bat                # Interactive Windows CLI launcher
+├── Cargo.toml                   # Rust crate manifest
+└── LICENSE                      # MIT License (Vumb-VibeCoder + upstream MIT attributions)
 ```
 
 ---
 
-## Giấy phép & Ghi nhận (Credits)
+## License & Credits
 
-Phát hành theo giấy phép **MIT** — xem chi tiết trong tệp [LICENSE](LICENSE).
+Released under the **MIT License** — see [LICENSE](LICENSE) for full details.
 
-- **Theme Engine & Tawa Rust Edition:** Bản quyền gốc (MIT) thuộc về **furinamikuvn (Nukumizu)** ([furinamikuvn/antigravity-custom-theme-mod](https://github.com/furinamikuvn/antigravity-custom-theme-mod)), phát triển trên nền tảng [giakiet22102006/antigravity-custom-theme-skill](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT).
-- **Gemini Web Composer & Tailscale Bridge Plugin:** Mô-đun mở rộng tích hợp trực tiếp trên nền tảng Lazy HTTP & CDP của Tawa Rust Edition.
+- **Gemini Web Composer & Tailscale Bridge Mod (`Antigravity-gemini-but-website`):** Copyright (c) 2026 **Vumb-VibeCoder (Asa)** — MIT License.
+- **Original Base Theme Engine (`antigravity-custom-theme-mod` — Tawa Rust Edition):** Copyright (c) 2026 **furinamikuvn (Nukumizu)** — [GitHub Repository](https://github.com/furinamikuvn/antigravity-custom-theme-mod) (MIT License).
+- **Original Upstream Project (`antigravity-custom-theme-skill`):** Copyright (c) 2026 **giakiet22102006** — [GitHub Repository](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT License).
