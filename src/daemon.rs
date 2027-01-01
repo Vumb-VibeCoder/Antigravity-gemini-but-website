@@ -86,11 +86,44 @@ fn preferred_media_port() -> u16 {
         .unwrap_or(DEFAULT_MEDIA_PORT)
 }
 
+fn read_bridge_token(paths: &AppPaths) -> String {
+    let mut candidates = Vec::new();
+    if let Ok(profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let p = Path::new(&profile)
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("tailscale-bridge")
+            .join("state.json");
+        candidates.push(p);
+    }
+    candidates.push(
+        paths
+            .root
+            .join("plugins")
+            .join("tailscale-bridge")
+            .join("state.json"),
+    );
+    for cand in candidates {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = val.get("token").and_then(Value::as_str) {
+                    if tok.len() >= 8 {
+                        return tok.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Reads config, user media inventory, and dist/theme_payload.js on-demand so large payloads are never held in idle RAM.
 fn build_injected_source(
     paths: &AppPaths,
     md5_cache: &Md5Cache,
     media_port: u16,
+    media_token: &str,
     missing_logged: &AtomicBool,
     echo_stdout: bool,
 ) -> Option<String> {
@@ -119,6 +152,9 @@ fn build_injected_source(
         String::new()
     };
     let media_base_json = serde_json::to_string(&media_base).unwrap_or_else(|_| r#""""#.into());
+    let media_token_json = serde_json::to_string(media_token).unwrap_or_else(|_| r#""""#.into());
+    let bridge_token = read_bridge_token(paths);
+    let bridge_token_json = serde_json::to_string(&bridge_token).unwrap_or_else(|_| r#""""#.into());
 
     let payload_code = match fs::read_to_string(&paths.payload_js) {
         Ok(s) => s,
@@ -137,6 +173,10 @@ fn build_injected_source(
     );
     out.push_str("window.__AGY_MEDIA_BASE_URL__ = ");
     out.push_str(&media_base_json);
+    out.push_str(";\nwindow.__AGY_MEDIA_TOKEN__ = ");
+    out.push_str(&media_token_json);
+    out.push_str(";\nwindow.__AGY_BRIDGE_TOKEN__ = ");
+    out.push_str(&bridge_token_json);
     out.push_str(";\nwindow.__AGY_INITIAL_CONFIG__ = ");
     out.push_str(&cfg_json);
     out.push_str(";\nwindow.__AGY_USER_MEDIA__ = ");
@@ -146,11 +186,13 @@ fn build_injected_source(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_session(
     target: CdpTarget,
     paths: Arc<AppPaths>,
     md5_cache: Md5Cache,
     media_port: u16,
+    media_token: Arc<String>,
     sessions: SessionMap,
     missing_logged: Arc<AtomicBool>,
     echo_stdout: bool,
@@ -180,6 +222,7 @@ fn spawn_session(
             &paths,
             &md5_cache,
             media_port,
+            &media_token,
             &sessions,
             &missing_logged,
             echo_stdout,
@@ -200,6 +243,7 @@ fn run_session_loop(
     paths: &AppPaths,
     md5_cache: &Md5Cache,
     media_port: u16,
+    media_token: &str,
     sessions: &SessionMap,
     missing_logged: &AtomicBool,
     echo_stdout: bool,
@@ -238,7 +282,7 @@ fn run_session_loop(
                        pending_doc_script_call_id: &mut Option<u64>|
      -> Result<()> {
         let Some(src) =
-            build_injected_source(paths, md5_cache, media_port, missing_logged, echo_stdout)
+            build_injected_source(paths, md5_cache, media_port, media_token, missing_logged, echo_stdout)
         else {
             return Ok(());
         };
@@ -455,6 +499,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     let mut media_srv =
         MediaServer::start(Arc::clone(&paths), Arc::clone(&md5_cache), preferred_media_port())?;
     let media_port = media_srv.port();
+    let media_token = Arc::new(media_srv.token().to_string());
 
     let sessions: SessionMap = Arc::new(Mutex::new(HashMap::new()));
     let missing_logged = Arc::new(AtomicBool::new(false));
@@ -576,6 +621,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                             Arc::clone(&paths),
                             Arc::clone(&md5_cache),
                             media_port,
+                            Arc::clone(&media_token),
                             Arc::clone(&sessions),
                             Arc::clone(&missing_logged),
                             opts.echo_stdout,

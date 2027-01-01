@@ -8,7 +8,7 @@ import { execFile, spawn } from "node:child_process";
 // =========================================================================
 const VALID_POLICY_MODES = ["always-proceed", "request-review", "strict", "proceed-in-sandbox"];
 const DEFAULT_POLICY = {
-  mode: "always-proceed", // always-proceed | request-review | strict | proceed-in-sandbox
+  mode: "proceed-in-sandbox", // always-proceed | request-review | strict | proceed-in-sandbox
   commandAllowlist: [
     "git status",
     "git diff",
@@ -175,21 +175,60 @@ export function checkWritePathPolicy(pluginDir, absPath, workspaceDir = "", brai
 
 export function buildExecutionEnv(pluginDir, workspaceDir = "") {
   const pol = loadPolicy(pluginDir, workspaceDir);
-  if (pol.mode !== "proceed-in-sandbox") return { ...process.env };
   const clean = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (/(TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL|AUTH|COOKIE|PRIVATE)/i.test(k)) continue;
     clean[k] = v;
   }
-  clean.AGY_SANDBOX = "1";
+  if (pol.mode === "proceed-in-sandbox") {
+    clean.AGY_SANDBOX = "1";
+  }
   return clean;
 }
 
-export function checkDomainPolicy(pluginDir, rawUrl, workspaceDir = "") {
+function isLoopbackHostname(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+function isPrivateOrInternalHost(host) {
+  const h = String(host || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (isLoopbackHostname(h)) return true;
+  if (h === "0.0.0.0" || h === "::" || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".ts.net")) return true;
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale CGNAT 100.64.0.0/10
+  }
+  if (/^(fc|fd)[0-9a-f]{2}:/i.test(h) || /^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  return false;
+}
+
+export function checkDomainPolicy(pluginDir, rawUrl, workspaceDir = "", opts = {}) {
   const pol = loadPolicy(pluginDir, workspaceDir);
   let host = "";
-  try { host = new URL(rawUrl).hostname.toLowerCase(); } catch { return { allowed: false, reason: "URL không hợp lệ." }; }
-  if (host === "127.0.0.1" || host === "localhost" || host === "::1") return { allowed: true };
+  let protocol = "";
+  try {
+    const u = new URL(rawUrl);
+    host = u.hostname.toLowerCase();
+    protocol = u.protocol.toLowerCase();
+  } catch {
+    return { allowed: false, reason: "URL không hợp lệ." };
+  }
+  if (protocol !== "http:" && protocol !== "https:") {
+    return { allowed: false, reason: `Chỉ cho phép giao thức http/https (từ chối "${protocol}").` };
+  }
+  if (opts.allowLocalhost && isLoopbackHostname(host)) {
+    return { allowed: true };
+  }
+  if (isPrivateOrInternalHost(host)) {
+    return { allowed: false, reason: `Chặn SSRF tới địa chỉ nội bộ/Tailnet "${host}".` };
+  }
   for (const d of pol.domainDenylist) {
     const clean = String(d || "").trim().toLowerCase();
     if (clean && (host === clean || host.endsWith("." + clean))) {
@@ -202,8 +241,6 @@ export function checkDomainPolicy(pluginDir, rawUrl, workspaceDir = "") {
       return clean && (host === clean || host.endsWith("." + clean));
     });
     if (!ok) return { allowed: false, reason: `Domain "${host}" không nằm trong domainAllowlist.` };
-  } else if (pol.mode === "proceed-in-sandbox") {
-    return { allowed: false, reason: `Chế độ proceed-in-sandbox chặn domain ngoài "${host}" khi chưa thêm vào domainAllowlist.` };
   }
   return { allowed: true };
 }

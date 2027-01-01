@@ -295,22 +295,34 @@ fn media_server_full_http_contract() {
     assert!(hdr_eng.contains("application/javascript"));
     assert!(body_eng.starts_with(b"window.__AGY_LAZY_STUDIO__"));
 
-    // 7. OPTIONS /upload -> 204 with CORS
+    // 7. OPTIONS /upload -> 204 with strict localhost CORS (never wildcard), 403 for untrusted Origin
+    let tok = srv.token().to_string();
     let (st_opt, hdr_opt, _) = http_raw(
         port,
         format!(
-            "OPTIONS /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "OPTIONS /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://127.0.0.1:53265\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     );
     assert_eq!(st_opt, 204);
-    assert!(hdr_opt.contains("Access-Control-Allow-Origin: *"));
+    assert!(hdr_opt.contains("Access-Control-Allow-Origin: https://127.0.0.1:53265"));
+    assert!(!hdr_opt.contains("Access-Control-Allow-Origin: *"));
+
+    let (st_evil_opt, hdr_evil_opt, _) = http_raw(
+        port,
+        format!(
+            "OPTIONS /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_evil_opt, 403);
+    assert!(!hdr_evil_opt.contains("Access-Control-Allow-Origin"));
 
     // 8. POST /upload (Content-Length) + duplicate check
     let vid_payload = b"INTEGRATION_VIDEO_PAYLOAD_ABCDEF";
     let req_up1 = [
         format!(
-            "POST /upload?name=clip%201.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /upload?name=clip%201.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agy-Token: {tok}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             vid_payload.len()
         )
         .into_bytes(),
@@ -336,7 +348,7 @@ fn media_server_full_http_contract() {
     let chunked_body = format!("{:x}\r\n", img_bytes.len());
     let req_chunked = [
         format!(
-            "POST /upload?name=clip_chunked.png HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            "POST /upload?name=clip_chunked.png HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agy-Token: {tok}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         )
         .into_bytes(),
         chunked_body.into_bytes(),
@@ -354,7 +366,7 @@ fn media_server_full_http_contract() {
     let (st_list, _, body_list) = http_raw(
         port,
         format!(
-            "GET /user_media_list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "GET /user_media_list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agy-Token: {tok}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -376,7 +388,7 @@ fn media_server_full_http_contract() {
     let del_json = serde_json::to_vec(&json!({ "url": uploaded_url })).unwrap();
     let req_del = [
         format!(
-            "POST /delete_media HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /delete_media HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Agy-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             del_json.len()
         )
         .into_bytes(),

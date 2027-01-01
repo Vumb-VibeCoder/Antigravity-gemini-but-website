@@ -1394,7 +1394,8 @@ export class GeminiBrowser {
   }
 
   async sendAndWait(prompt, opts = {}) {
-    const timeoutMs = typeof opts === "number" ? opts : (opts.timeoutMs || 180000);
+    const rawTimeout = typeof opts === "number" ? opts : (opts.timeoutMs ?? 0);
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 0;
     const onStatus = typeof opts === "object" && typeof opts.onStatus === "function" ? opts.onStatus : () => {};
     const hasBusReply = typeof opts === "object" && typeof opts.hasBusReply === "function" ? opts.hasBusReply : () => false;
     const hasRecentToolActivity = typeof opts === "object" && typeof opts.hasRecentToolActivity === "function" ? opts.hasRecentToolActivity : () => false;
@@ -1585,7 +1586,7 @@ export class GeminiBrowser {
       });
 
       const sentAt = Date.now();
-      const deadline = sentAt + timeoutMs;
+      const deadline = timeoutMs > 0 ? sentAt + timeoutMs : Infinity;
       let stableTicks = 0;
       let busDoneTicks = 0;
       let latestReply = "";
@@ -1684,11 +1685,11 @@ export class GeminiBrowser {
                 }
                 continue;
               }
-              // Fail-fast thay vì treo 5 phút nếu web không bắt đầu phản hồi
-              if (!sawActivity && !promptedPermission && elapsedSinceSend > 28000) {
+              // Fail-fast nếu sau 60s web vẫn hoàn toàn không bắt đầu phản hồi
+              if (!sawActivity && !promptedPermission && elapsedSinceSend > 60000) {
                 return {
                   ok: false,
-                  error: `Gemini Web không bắt đầu phản hồi sau 28s (${cur.url || page.url || ""}). Hãy bấm Show Chrome (Alt+G) để kiểm tra hoặc thử gửi lại.`,
+                  error: `Gemini Web không bắt đầu phản hồi sau 60s (${cur.url || page.url || ""}). Hãy bấm Show Chrome (Alt+G) để kiểm tra hoặc thử gửi lại.`,
                   url: cur.url || page.url || "",
                 };
               }

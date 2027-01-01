@@ -52,8 +52,19 @@ const geminiBrowser = new GeminiBrowser(CHROME_PROFILE_DIR, 9333);
 
 persistRuntimeEnvIfPresent(PLUGIN_DIR);
 
+const HTTP_LOG_MAX_BYTES = 2 * 1024 * 1024;
 function logHttp(method, rawUrl, status, extra = "") {
   try {
+    try {
+      const st = fs.statSync(HTTP_LOG_PATH);
+      if (st.size > HTTP_LOG_MAX_BYTES) {
+        const backup = `${HTTP_LOG_PATH}.1`;
+        try { fs.rmSync(backup, { force: true }); } catch {}
+        fs.renameSync(HTTP_LOG_PATH, backup);
+      }
+    } catch {
+      // file does not exist yet
+    }
     const safeUrl = state?.token ? String(rawUrl || "").replaceAll(state.token, "<token>") : String(rawUrl || "");
     const line = `[${new Date().toISOString()}] ${method} ${safeUrl} -> ${status}${extra ? " " + extra : ""}\n`;
     fs.appendFileSync(HTTP_LOG_PATH, line, "utf8");
@@ -77,6 +88,7 @@ function loadState() {
       geminiEffort: validEffort ? parsed.geminiEffort : "medium",
       forwardToConversation: parsed.forwardToConversation !== false,
       autoStartBridge: Boolean(parsed.autoStartBridge),
+      tailscaleDnsName: typeof parsed.tailscaleDnsName === "string" ? parsed.tailscaleDnsName.trim().toLowerCase() : "",
       messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-100) : [],
     };
     if (!validModel || !validEffort) saveState(next);
@@ -91,6 +103,7 @@ function loadState() {
       geminiEffort: "medium",
       forwardToConversation: true,
       autoStartBridge: false,
+      tailscaleDnsName: "",
       messages: [],
     };
     saveState(fresh);
@@ -530,6 +543,10 @@ async function ensureTailscaleFunnelHealth() {
         dnsName: after.dnsName || "",
         checkedAt: Date.now(),
       };
+      if (lastTailscaleHealth.dnsName && state.tailscaleDnsName !== lastTailscaleHealth.dnsName.toLowerCase()) {
+        state.tailscaleDnsName = lastTailscaleHealth.dnsName.toLowerCase();
+        saveState(state);
+      }
     } else {
       lastTailscaleHealth = {
         running: Boolean(info.running),
@@ -538,6 +555,10 @@ async function ensureTailscaleFunnelHealth() {
         dnsName: info.dnsName || "",
         checkedAt: Date.now(),
       };
+      if (lastTailscaleHealth.dnsName && state.tailscaleDnsName !== lastTailscaleHealth.dnsName.toLowerCase()) {
+        state.tailscaleDnsName = lastTailscaleHealth.dnsName.toLowerCase();
+        saveState(state);
+      }
     }
   } catch (err) {
     logHttp("TAILSCALE", "auto-heal-err", 500, String(err?.message || err));
@@ -694,14 +715,98 @@ async function forwardPromptToAntigravity(text, meta = {}) {
   }
 }
 
-function sendJson(res, status, data, extraHeaders = {}) {
+function getPinnedTailscaleDns() {
+  return String(lastTailscaleHealth?.dnsName || state?.tailscaleDnsName || "").trim().toLowerCase().replace(/\.$/, "");
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin || typeof origin !== "string") return false;
+  const o = origin.trim();
+  if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(o)) return true;
+  if (/^(vscode-file|app):\/\//i.test(o)) return true;
+  const pinned = getPinnedTailscaleDns();
+  if (pinned) {
+    try {
+      const u = new URL(o);
+      if (u.protocol === "https:" && u.hostname.toLowerCase() === pinned) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+function isAllowedHost(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== "string") return false;
+  const h = hostHeader.trim().toLowerCase();
+  if (/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(h)) return true;
+  const bare = h.replace(/:\d+$/, "");
+  const pinned = getPinnedTailscaleDns();
+  if (pinned) {
+    return bare === pinned;
+  }
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/.test(bare)) return true;
+  return false;
+}
+
+// Rate limiter cho các request đi qua Funnel/remote (chống brute-force & spam log)
+const rateBuckets = new Map();
+function getClientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return xff || String(req.socket?.remoteAddress || "unknown");
+}
+function checkRateLimit(ip, isFailure = false) {
+  const now = Date.now();
+  let rec = rateBuckets.get(ip);
+  if (!rec) {
+    rec = { hits: [], fails: [], blockedUntil: 0 };
+    rateBuckets.set(ip, rec);
+    if (rateBuckets.size > 500) {
+      for (const [k, v] of rateBuckets) {
+        if (v.blockedUntil < now && (!v.hits.length || now - v.hits[v.hits.length - 1] > 120_000)) {
+          rateBuckets.delete(k);
+        }
+      }
+    }
+  }
+  if (rec.blockedUntil > now) return { allowed: false, retryAfterSec: Math.ceil((rec.blockedUntil - now) / 1000) };
+  rec.hits = rec.hits.filter((t) => now - t < 60_000);
+  rec.fails = rec.fails.filter((t) => now - t < 60_000);
+  if (isFailure) {
+    rec.fails.push(now);
+    if (rec.fails.length >= 20) {
+      rec.blockedUntil = now + 5 * 60_000;
+      return { allowed: false, retryAfterSec: 300 };
+    }
+    return { allowed: true };
+  }
+  rec.hits.push(now);
+  if (rec.hits.length > 180) {
+    rec.blockedUntil = now + 60_000;
+    return { allowed: false, retryAfterSec: 60 };
+  }
+  return { allowed: true };
+}
+
+function corsHeadersFor(req) {
+  const origin = req && req.headers ? String(req.headers.origin || "").trim() : "";
+  if (!origin || !isAllowedOrigin(origin)) {
+    return { Vary: "Origin" };
+  }
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version,X-Agy-Token",
+    Vary: "Origin",
+  };
+}
+
+function sendJsonWithReq(res, status, data, extraHeaders = {}, req = null) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version",
+    ...corsHeadersFor(req),
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -710,28 +815,57 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-function readBody(req, limit = 256 * 1024) {
+function readBody(req, limit = 256 * 1024, timeoutMs = 30_000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Request body timeout"));
+      req.destroy();
+    }, timeoutMs);
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
     req.on("data", (c) => {
       total += c.length;
       if (total > limit) {
-        reject(new Error(`Payload quá lớn (>${Math.round(limit / 1024)}KB)`));
+        done(reject, new Error(`Payload quá lớn (>${Math.round(limit / 1024)}KB)`));
         req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => done(resolve, Buffer.concat(chunks).toString("utf8")));
+    req.on("error", (err) => done(reject, err));
   });
 }
 
-function checkAuth(req) {
-  if (!state.token) return true;
+function checkAuth(req, allowQueryToken = false) {
+  if (!state.token || state.token.length < 8) return false;
   const auth = String(req.headers.authorization || "");
-  return auth === `Bearer ${state.token}`;
+  if (auth.startsWith("Bearer ") && timingSafeStrEq(auth.slice(7), state.token)) {
+    return true;
+  }
+  const xTok = String(req.headers["x-agy-token"] || "");
+  if (xTok && timingSafeStrEq(xTok, state.token)) {
+    return true;
+  }
+  if (allowQueryToken) {
+    try {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      const qTok = u.searchParams.get("token") || "";
+      if (qTok && timingSafeStrEq(qTok, state.token)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
 }
 
 function timingSafeStrEq(a, b) {
@@ -805,11 +939,40 @@ function startBridgeServer() {
   return new Promise((resolve) => {
     bridgeError = null;
     const srv = http.createServer(async (req, res) => {
+      const sendJson = (r, status, data, extraHeaders = {}) => sendJsonWithReq(r, status, data, extraHeaders, req);
+      const sendReqJson = (status, data, extraHeaders = {}) => sendJsonWithReq(res, status, data, extraHeaders, req);
+      const hostHeader = String(req.headers.host || "");
+      const originHeader = String(req.headers.origin || "").trim();
+
+      // Chặn DNS Rebinding: chỉ chấp nhận Host loopback hoặc Tailscale hợp lệ
+      if (!isAllowedHost(hostHeader)) {
+        logHttp(req.method, req.url || "/", 403, `bad-host="${hostHeader.slice(0, 60)}"`);
+        res.writeHead(403, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        });
+        res.end("Forbidden: invalid Host header");
+        return;
+      }
+
+      // Chặn mọi website lạ gửi cross-origin request vào localhost
+      if (originHeader && !isAllowedOrigin(originHeader)) {
+        logHttp(req.method, req.url || "/", 403, `bad-origin="${originHeader.slice(0, 80)}"`);
+        res.writeHead(403, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+        });
+        res.end("Forbidden: untrusted Origin");
+        return;
+      }
+
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type,Authorization,Accept,Mcp-Session-Id,MCP-Protocol-Version",
+          ...corsHeadersFor(req),
+          "Cache-Control": "no-store",
         });
         res.end();
         return;
@@ -840,14 +1003,36 @@ function startBridgeServer() {
       };
       const route = stripMount(normalized);
 
-      // Internal control endpoint (chỉ từ 127.0.0.1) để UI MCP đồng bộ Stop với --daemon
+      // Internal control & loopback detection (chỉ chấp nhận trực tiếp từ 127.0.0.1, không qua Tailscale Funnel/proxy)
+      const hostBare = hostHeader.trim().toLowerCase().replace(/:\d+$/, "");
+      const isLoopbackHost = hostBare === "127.0.0.1" || hostBare === "localhost" || hostBare === "[::1]";
       const isDirectLocal =
+        isLoopbackHost &&
         !req.headers["x-forwarded-for"] &&
+        !req.headers["x-forwarded-host"] &&
         !req.headers["tailscale-user-login"] &&
         (req.socket.remoteAddress === "127.0.0.1" || req.socket.remoteAddress === "::1" || req.socket.remoteAddress === "::ffff:127.0.0.1");
 
+      const clientIp = getClientIp(req);
+      if (!isDirectLocal) {
+        const rl = checkRateLimit(clientIp, false);
+        if (!rl.allowed) {
+          res.writeHead(429, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Retry-After": String(rl.retryAfterSec || 60),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          });
+          res.end("Too Many Requests");
+          return;
+        }
+      }
+
       if (isDirectLocal && req.method === "POST" && route === "/_internal/shutdown") {
-        sendJson(res, 200, { ok: true, stopping: true });
+        if (!checkAuth(req)) {
+          return sendReqJson(401, { ok: false, error: "Unauthorized: thiếu hoặc sai Bearer token." });
+        }
+        sendReqJson(200, { ok: true, stopping: true });
         setTimeout(async () => {
           await stopBridgeServer();
           if (IS_DAEMON) process.exit(0);
@@ -860,6 +1045,7 @@ function startBridgeServer() {
       if (mcpMatch) {
         const suppliedToken = mcpMatch[1];
         if (!timingSafeStrEq(suppliedToken, state.token)) {
+          if (!isDirectLocal) checkRateLimit(clientIp, true);
           logHttp(req.method, rawUrl, 404, `bad-token ua="${ua}"`);
           res.writeHead(404, {
             "Content-Type": "text/plain; charset=utf-8",
@@ -921,8 +1107,26 @@ function startBridgeServer() {
         }
       }
 
+      // Khóa toàn bộ route nội bộ (/gemini/*, /send, /messages, /health, /) khỏi Tailscale Funnel/proxy.
+      // Chỉ /<token>/mcp (đã xử lý ở trên) và /.well-known/* được đi qua Funnel.
+      if (!isDirectLocal) {
+        checkRateLimit(clientIp, true);
+        logHttp(req.method, rawUrl, 404, `funnel-blocked ua="${ua}"`);
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        });
+        res.end("");
+        return;
+      }
+
       if (req.method === "GET" && (route === "/" || route === "/health")) {
-        return sendJson(res, 200, {
+        if (!checkAuth(req)) {
+          return sendReqJson(200, { ok: true, service: "antigravity-tailscale-bridge" });
+        }
+        return sendReqJson(200, {
           ok: true,
           service: "antigravity-tailscale-bridge",
           port: state.port,
@@ -934,8 +1138,10 @@ function startBridgeServer() {
       }
 
       if (route.startsWith("/gemini/")) {
-        if (!isDirectLocal && !checkAuth(req)) {
-          return sendJson(res, 401, { ok: false, error: "Unauthorized: thiếu hoặc sai Bearer token." });
+        const allowQueryTok = req.method === "GET" && route === "/gemini/media";
+        if (!checkAuth(req, allowQueryTok)) {
+          logHttp(req.method, rawUrl, 401, "gemini-auth");
+          return sendReqJson(401, { ok: false, error: "Unauthorized: thiếu hoặc sai Bearer token." });
         }
         try {
           if (req.method === "GET" && route === "/gemini/status") {
@@ -1154,7 +1360,8 @@ function startBridgeServer() {
             res.writeHead(200, {
               "Content-Type": mimeMap[ext],
               "Content-Length": buf.length,
-              "Access-Control-Allow-Origin": "*",
+              ...corsHeadersFor(req),
+              "X-Content-Type-Options": "nosniff",
               "Cache-Control": "no-store",
             });
             res.end(buf);
@@ -1241,7 +1448,7 @@ function startBridgeServer() {
                 roundsExecuted = round;
                 const roundStartSeq = busSeq;
                 result = await geminiBrowser.sendAndWait(currentPrompt, {
-                  timeoutMs: isTaskModel ? 600000 : 300000,
+                  timeoutMs: 0,
                   attachments: currentAtts,
                   onStatus: (text) => emitBusEvent("status", { text, turnId: currentActiveTurnId }),
                   hasBusReply: () => busEvents.some((e) => e.id > roundStartSeq && e.turnId === currentActiveTurnId && e.kind === "assistant"),
@@ -1383,6 +1590,11 @@ function startBridgeServer() {
       return;
     });
 
+    srv.requestTimeout = 0;
+    srv.timeout = 0;
+    srv.headersTimeout = 15_000;
+    srv.keepAliveTimeout = 60_000;
+
     srv.on("error", (err) => {
       bridgeError = err?.message || String(err);
       bridgeRunning = false;
@@ -1426,6 +1638,7 @@ async function stopBridgeServer() {
     try {
       await fetch(`http://127.0.0.1:${state.port}/_internal/shutdown`, {
         method: "POST",
+        headers: { Authorization: `Bearer ${state.token}` },
         signal: AbortSignal.timeout(1500),
       });
     } catch {
@@ -2206,7 +2419,13 @@ function buildAppHtml() {
     if (ts.running) {
       const host = ts.dnsName || "";
       const ip = ts.ips && ts.ips[0] ? ts.ips[0] : "";
-      tsTextEl.innerHTML = 'Tailscale connected' + (host ? ' <span class="notice-meta">· ' + host.replace(/</g, "&lt;") + (ip ? ' · ' + ip.replace(/</g, "&lt;") : '') + '</span>' : '');
+      tsTextEl.textContent = "Tailscale connected";
+      if (host) {
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "notice-meta";
+        metaSpan.textContent = " · " + host + (ip ? " · " + ip : "");
+        tsTextEl.appendChild(metaSpan);
+      }
     } else {
       tsTextEl.textContent = ts.installed ? ("Tailscale not ready (" + ts.backendState + ")") : "Tailscale is not installed.";
     }

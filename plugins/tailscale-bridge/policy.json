@@ -1,5 +1,5 @@
 {
-  "mode": "always-proceed",
+  "mode": "proceed-in-sandbox",
   "commandAllowlist": [
     "git status",
     "git diff",

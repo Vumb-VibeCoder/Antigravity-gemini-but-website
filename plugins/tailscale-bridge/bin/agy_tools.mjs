@@ -424,6 +424,28 @@ function resolveSafePath(pluginDir, inputPath) {
   if (lower.includes("app.asar")) {
     throw new Error("Không được phép thao tác trực tiếp lên app.asar.");
   }
+  const sensitiveSegments = [
+    "\\.ssh\\",
+    "\\.gnupg\\",
+    "\\.aws\\",
+    "\\.azure\\",
+    "\\.kube\\",
+    "\\.docker\\",
+    "\\appdata\\local\\google\\chrome\\user data",
+    "\\appdata\\local\\microsoft\\edge\\user data",
+    "\\appdata\\roaming\\mozilla\\firefox",
+    "\\tailscale-bridge\\chrome-profile",
+  ];
+  const lowerSlash = lower.endsWith("\\") ? lower : lower + "\\";
+  for (const seg of sensitiveSegments) {
+    if (lowerSlash.includes(seg)) {
+      throw new Error(`Bị chặn truy cập thư mục nhạy cảm: ${target}`);
+    }
+  }
+  const baseName = path.basename(lower);
+  if ((baseName === "state.json" || baseName === "runtime_env.json") && lower.includes("tailscale-bridge")) {
+    throw new Error(`Bị chặn truy cập tệp bí mật cầu nối: ${baseName}`);
+  }
   return target;
 }
 
@@ -1834,7 +1856,7 @@ export async function executeRemoteTool(toolName, args, ctx) {
 
     if (toolName === "browser_action") {
       if (String(args.action || "").toLowerCase() === "navigate" && args.url) {
-        const dPol = checkDomainPolicy(pluginDir, args.url, hookWsDir);
+        const dPol = checkDomainPolicy(pluginDir, args.url, hookWsDir, { allowLocalhost: true });
         if (!dPol.allowed) return finish(`Bị chặn bởi Policy domain: ${dPol.reason}`, true);
       }
       const res = await executeBrowserAction(args, {
@@ -2054,10 +2076,23 @@ export async function executeRemoteTool(toolName, args, ctx) {
     if (toolName === "web_fetch") {
       const targetUrl = String(args.url || "").trim();
       if (!/^https?:\/\//i.test(targetUrl)) return finish("URL phải bắt đầu bằng http:// hoặc https://.", true);
-      const dPol = checkDomainPolicy(pluginDir, targetUrl, hookWsDir);
-      if (!dPol.allowed) return finish(`Bị chặn bởi Policy domain: ${dPol.reason}`, true);
       const maxChars = Math.max(500, Math.min(30000, Number(args.maxChars) || 12000));
-      const res = await fetch(targetUrl, { signal: AbortSignal.timeout(15000), headers: { "User-Agent": "Antigravity-MCP-Bridge/1.0" } });
+      let currentUrl = targetUrl;
+      let res = null;
+      for (let hop = 0; hop < 5; hop++) {
+        const dPol = checkDomainPolicy(pluginDir, currentUrl, hookWsDir, { allowLocalhost: false });
+        if (!dPol.allowed) return finish(`Bị chặn bởi Policy domain: ${dPol.reason}`, true);
+        res = await fetch(currentUrl, {
+          signal: AbortSignal.timeout(15000),
+          redirect: "manual",
+          headers: { "User-Agent": "Antigravity-MCP-Bridge/1.0" },
+        });
+        if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+          currentUrl = new URL(res.headers.get("location"), currentUrl).toString();
+          continue;
+        }
+        break;
+      }
       const raw = await res.text();
       const clean = raw
         .replace(/<script[\s\S]*?<\/script>/gi, "")
@@ -2065,7 +2100,7 @@ export async function executeRemoteTool(toolName, args, ctx) {
         .replace(/<[^>]+>/g, " ")
         .replace(/\s{2,}/g, " ")
         .trim();
-      return finish(`HTTP ${res.status} ${targetUrl}\n\n${clean.slice(0, maxChars)}`, !res.ok);
+      return finish(`HTTP ${res.status} ${currentUrl}\n\n${clean.slice(0, maxChars)}`, !res.ok);
     }
 
     if (toolName === "antigravity_status") {

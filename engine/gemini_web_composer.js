@@ -15,6 +15,13 @@
     const STORAGE_KEY = "agy_gemini_web_mode_v1";
     const HISTORY_KEY = "agy_gemini_web_turns_by_conv_v2";
     const BRIDGE_BASE = "http://127.0.0.1:8788";
+    const getBridgeToken = () => (typeof window.__AGY_BRIDGE_TOKEN__ === "string" ? window.__AGY_BRIDGE_TOKEN__.trim() : "");
+    const bridgeHeaders = (extra = {}) => {
+        const h = { ...extra };
+        const tok = getBridgeToken();
+        if (tok) h["Authorization"] = `Bearer ${tok}`;
+        return h;
+    };
 
     if (typeof window.__AGY_GEMINI_WEB_COMPOSER_REMOVE__ === "function") {
         try { window.__AGY_GEMINI_WEB_COMPOSER_REMOVE__(); } catch (_) {}
@@ -48,22 +55,47 @@
     let mentionQueryToken = "";
     let mentionFetchSeq = 0;
 
-    // Dọn các lượt bị treo pending:true từ phiên cũ (tránh kẹt chữ "Working 9999s" mãi mãi sau khi reload/restart)
-    const sanitizeStalePendingTurns = (mapObj) => {
+    // Dọn các lượt bị treo pending:true từ phiên cũ (tránh kẹt "Working 9999s" nhưng không ép cứng "Stopped after 30s")
+    const sanitizeStalePendingTurns = (mapObj, opts = {}) => {
         if (!mapObj || typeof mapObj !== "object") return false;
         let changed = false;
+        const now = Date.now();
         const activeId = activeTurn ? activeTurn.id : null;
+        const graceMs = Number(opts.graceMs || 0);
         for (const list of Object.values(mapObj)) {
             if (!Array.isArray(list)) continue;
             for (const t of list) {
                 if (t && t.pending && t.id !== activeId) {
+                    const started = Number(t.startedAt || t.id || now);
+                    if (graceMs > 0 && now - started < graceMs) {
+                        continue;
+                    }
                     t.pending = false;
-                    t.stopped = true;
-                    const started = Number(t.startedAt || t.id || Date.now());
-                    t.finishedAt = t.finishedAt || Math.min(Date.now(), started + 30000);
-                    t.elapsedSec = Math.max(1, Math.min(300, Math.round((t.finishedAt - started) / 1000)));
+                    const hasRealReply = Boolean(t.reply && String(t.reply).trim() && t.reply !== "(Đã dừng)");
+                    if (hasRealReply) {
+                        t.stopped = false;
+                    } else {
+                        t.stopped = true;
+                    }
+                    // Ưu tiên timestamp thực tế cuối cùng từ tool/finish thay vì ép cứng +30000ms (30s)
+                    let lastTs = Number(t.finishedAt || 0);
+                    if (!lastTs && Array.isArray(t.tools) && t.tools.length) {
+                        for (const tk of t.tools) {
+                            const ts = Number((tk && (tk.finishedAt || tk.timestamp || tk.startedAt)) || 0);
+                            if (ts > lastTs) lastTs = ts;
+                        }
+                    }
+                    if (!lastTs || lastTs < started) {
+                        lastTs = now;
+                    }
+                    t.finishedAt = lastTs;
+                    t.elapsedSec = Math.max(1, Math.min(3600, Math.round((t.finishedAt - started) / 1000)));
                     if (Array.isArray(t.plan) && t.plan.length) {
-                        t.plan = t.plan.map((st) => (st.status === "in_progress" ? { ...st, status: "skipped" } : st));
+                        t.plan = t.plan.map((st) =>
+                            st.status === "in_progress"
+                                ? { ...st, status: hasRealReply ? "done" : "skipped" }
+                                : st
+                        );
                     }
                     changed = true;
                 }
@@ -81,7 +113,8 @@
             const parsed = JSON.parse(saved);
             if (parsed && typeof parsed === "object") {
                 turnsByConv = parsed;
-                const cleaned = sanitizeStalePendingTurns(turnsByConv);
+                // Cho phép lượt đang chạy trong vòng 5 phút gần nhất được kiểm tra lại với Bridge trước khi chốt stale
+                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 5 * 60 * 1000 });
                 if (!fromLs || cleaned) localStorage.setItem(HISTORY_KEY, JSON.stringify(turnsByConv));
             }
         }
@@ -124,6 +157,8 @@
     };
 
     let historySaveTimer = null;
+    let activePollTimer = null;
+    let recoveryPollTimer = null;
     const persistTurns = (immediate = false) => {
         try {
             const entries = Object.entries(turnsByConv)
@@ -137,7 +172,7 @@
             const pushToBridge = () => {
                 fetch(`${BRIDGE_BASE}/gemini/history`, {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: bridgeHeaders({ "Content-Type": "application/json" }),
                     body: JSON.stringify({ turnsByConv: slim }),
                 }).catch(() => {});
             };
@@ -152,7 +187,9 @@
 
     const loadHistoryFromBridge = async () => {
         try {
-            const res = await fetch(`${BRIDGE_BASE}/gemini/history`);
+            const res = await fetch(`${BRIDGE_BASE}/gemini/history`, {
+                headers: bridgeHeaders(),
+            });
             const data = await res.json();
             if (!data || !data.ok || !data.turnsByConv || typeof data.turnsByConv !== "object") return;
             let merged = false;
@@ -160,21 +197,152 @@
                 if (!Array.isArray(savedList) || !savedList.length) continue;
                 const localList = Array.isArray(turnsByConv[cid]) ? turnsByConv[cid] : [];
                 if (!localList.length) {
-                    turnsByConv[cid] = savedList;
+                    const seenSaved = new Set();
+                    turnsByConv[cid] = savedList
+                        .filter((x) => x && !seenSaved.has(x.id) && (seenSaved.add(x.id), true))
+                        .sort((a, b) => Number(a.startedAt || a.id || 0) - Number(b.startedAt || b.id || 0));
                     merged = true;
                 } else {
                     const seen = new Set(localList.map((x) => x.id));
-                    const extra = savedList.filter((x) => !seen.has(x.id));
+                    const extra = savedList.filter((x) => x && !seen.has(x.id));
                     if (extra.length) {
-                        turnsByConv[cid] = [...extra, ...localList].sort((a, b) => (a.startedAt || a.id || 0) - (b.startedAt || b.id || 0));
+                        turnsByConv[cid] = [...extra, ...localList].sort((a, b) => Number(a.startedAt || a.id || 0) - Number(b.startedAt || b.id || 0));
                         merged = true;
                     }
                 }
             }
             if (merged) {
-                sanitizeStalePendingTurns(turnsByConv);
+                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 5 * 60 * 1000 });
                 writeHistoryLocal(turnsByConv);
+                if (cleaned) persistTurns(true);
                 renderTurns(false);
+            }
+            // Kiểm tra và tự nối lại polling cho các lượt pending khi bị hot-reload/reload giữa chừng
+            const findOrphanPendingTurns = () => {
+                const resList = [];
+                for (const list of Object.values(turnsByConv)) {
+                    if (!Array.isArray(list)) continue;
+                    for (const t of list) {
+                        if (t && t.pending && (!activeTurn || t.id !== activeTurn.id)) {
+                            resList.push(t);
+                        }
+                    }
+                }
+                return resList;
+            };
+
+            const applyRecoveredEvents = (t, evList) => {
+                const tid = String(t.id || "");
+                const mine = evList.filter((e) => e && String(e.turnId || "") === tid);
+                if (!mine.length) return false;
+                let changed = false;
+                if (!Array.isArray(t.tools)) t.tools = [];
+                for (const ev of mine) {
+                    if (ev.kind === "status" && ev.text && t.status !== ev.text) {
+                        t.status = ev.text;
+                        changed = true;
+                    } else if (ev.kind === "plan" && Array.isArray(ev.steps)) {
+                        t.plan = ev.steps;
+                        if (ev.focus) t.status = ev.focus;
+                        changed = true;
+                    } else if (ev.kind === "tool" && ev.tool) {
+                        if (!(ev.callId && t.tools.some((x) => x.callId === ev.callId))) {
+                            t.tools.push({
+                                callId: ev.callId || "",
+                                tool: ev.tool,
+                                args: ev.args || {},
+                                resolvedPath: ev.resolvedPath || "",
+                                output: "",
+                                added: 0,
+                                removed: 0,
+                            });
+                            changed = true;
+                        }
+                    } else if (ev.kind === "tool_done") {
+                        const match = (ev.callId && t.tools.find((x) => x.callId === ev.callId)) || t.tools[t.tools.length - 1];
+                        if (match) {
+                            if (ev.resolvedPath) match.resolvedPath = ev.resolvedPath;
+                            if (ev.output) match.output = ev.output;
+                            if (ev.added) match.added = ev.added;
+                            if (ev.removed) match.removed = ev.removed;
+                            changed = true;
+                        }
+                    } else if (ev.kind === "image" && ev.path) {
+                        if (!Array.isArray(t.images)) t.images = [];
+                        if (!t.images.some((im) => im.path === ev.path)) {
+                            t.images.push({ path: ev.path, name: ev.name || "image.png", caption: ev.caption || "" });
+                            changed = true;
+                        }
+                    }
+                }
+                const replies = mine
+                    .filter((e) => e.kind === "assistant" && e.text)
+                    .map((e) => String(e.text).trim())
+                    .filter(Boolean);
+                if (replies.length) {
+                    t.reply = replies.join("\n\n");
+                    t.pending = false;
+                    t.stopped = false;
+                    const lastEv = mine[mine.length - 1];
+                    const started = Number(t.startedAt || t.id || Date.now());
+                    t.finishedAt = Number((lastEv && lastEv.timestamp) || Date.now());
+                    t.elapsedSec = Math.max(1, Math.round((t.finishedAt - started) / 1000));
+                    if (Array.isArray(t.plan) && t.plan.length) {
+                        t.plan = t.plan.map((st) =>
+                            st.status === "in_progress" || st.status === "pending" ? { ...st, status: "done" } : st
+                        );
+                    }
+                    changed = true;
+                }
+                return changed;
+            };
+
+            const pollOrphanPendingOnce = async () => {
+                const orphans = findOrphanPendingTurns();
+                if (!orphans.length) {
+                    if (recoveryPollTimer) {
+                        clearInterval(recoveryPollTimer);
+                        recoveryPollTimer = null;
+                    }
+                    return;
+                }
+                try {
+                    const evRes = await fetch(`${BRIDGE_BASE}/gemini/events?since=0`, { headers: bridgeHeaders() });
+                    const evData = await evRes.json().catch(() => null);
+                    const evList = evData && Array.isArray(evData.events) ? evData.events : [];
+                    const bridgeBusy = Boolean(evData && evData.busy);
+                    let recovered = false;
+                    for (const t of orphans) {
+                        if (applyRecoveredEvents(t, evList)) recovered = true;
+                    }
+                    if (!bridgeBusy) {
+                        if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) recovered = true;
+                    }
+                    if (recovered) {
+                        persistTurns(true);
+                        renderTurns(true);
+                    }
+                    if (!findOrphanPendingTurns().length && recoveryPollTimer) {
+                        clearInterval(recoveryPollTimer);
+                        recoveryPollTimer = null;
+                    }
+                } catch (_) {
+                    if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) {
+                        persistTurns(true);
+                        renderTurns(false);
+                    }
+                    if (recoveryPollTimer) {
+                        clearInterval(recoveryPollTimer);
+                        recoveryPollTimer = null;
+                    }
+                }
+            };
+
+            if (findOrphanPendingTurns().length) {
+                await pollOrphanPendingOnce();
+                if (findOrphanPendingTurns().length && !recoveryPollTimer) {
+                    recoveryPollTimer = setInterval(pollOrphanPendingOnce, 700);
+                }
             }
         } catch (_) {}
     };
@@ -763,7 +931,7 @@
     flex-direction: column;
     gap: 12px;
     width: 100%;
-    padding: 12px 0 8px;
+    padding: 12px 0 36px;
     font-family: inherit;
     font-size: 14px;
     font-weight: 350;
@@ -798,7 +966,7 @@
 }
 .gw-pure-web-list {
     padding-top: clamp(24px, 8vh, 84px);
-    padding-bottom: 16px;
+    padding-bottom: 36px;
     box-sizing: border-box;
 }
 /* Bỏ min-height spacer (~585px) của tin nhắn Antigravity gốc khi có tin nhắn Gemini Web nối ngay phía sau */
@@ -827,6 +995,9 @@
     flex-direction: column;
     gap: 8px;
     width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    margin: 4px 0 12px;
 }
 .gw-turn.gw-turn-enter {
     animation: gwFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -866,6 +1037,9 @@
     font-weight: 350;
     line-height: 22.75px;
     word-break: break-word;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
     transition: padding 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .gw-card.is-compact {
@@ -3294,20 +3468,48 @@
         welcomeHiddenBody = null;
     };
 
-    const hideWelcomeHeading = (mainBody, composerBox) => {
+    const hideWelcomeHeading = (mainBody, composerBox, opts = {}) => {
         if (!mainBody || !composerBox) return;
-        if (welcomeHiddenBody === mainBody && hiddenWelcomeNodes.size > 0) return;
-        restoreWelcomeNodes();
+        const onlyEmptyState = Boolean(opts && opts.onlyEmptyState);
+        if (welcomeHiddenBody && welcomeHiddenBody !== mainBody) {
+            restoreWelcomeNodes();
+        }
         welcomeHiddenBody = mainBody;
         const cr = composerBox.getBoundingClientRect();
-        const nodes = mainBody.querySelectorAll("h1, h2, h3, p");
-        for (let i = 0; i < nodes.length; i += 1) {
-            const el = nodes[i];
-            if (el === composerBox || el.contains(composerBox) || composerBox.contains(el)) continue;
-            const t = (el.textContent || "").trim();
-            if (t.length > 0 && t.length < 120 && el.children.length === 0) {
+        const skipOwn = (el) =>
+            !el ||
+            el === composerBox ||
+            el.contains(composerBox) ||
+            composerBox.contains(el) ||
+            (el.closest && (el.closest(".gw-turn") || el.closest(`#${INLINE_THREAD_ID}`) || el.closest(`#${FALLBACK_CANVAS_ID}`)));
+
+        if (!onlyEmptyState) {
+            const nodes = mainBody.querySelectorAll("h1, h2, h3, p");
+            for (let i = 0; i < nodes.length; i += 1) {
+                const el = nodes[i];
+                if (hiddenWelcomeNodes.has(el) || skipOwn(el)) continue;
+                const t = (el.textContent || "").trim();
+                if (t.length > 0 && t.length < 120 && el.children.length === 0) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 80 && r.bottom <= cr.top + 4 && r.top > 40) {
+                        el.style.visibility = "hidden";
+                        hiddenWelcomeNodes.add(el);
+                    }
+                }
+            }
+        }
+
+        // Ẩn các nút/banner empty-state của Antigravity (vd: "Set up my environment") bị đè phía sau .gw-foot khi hội thoại đã có tin nhắn Gemini Web
+        const actionNodes = mainBody.querySelectorAll('button, a, [role="button"], div, span');
+        for (let i = 0; i < actionNodes.length; i += 1) {
+            const el = actionNodes[i];
+            if (hiddenWelcomeNodes.has(el) || skipOwn(el)) continue;
+            if (el.children && el.children.length > 3) continue;
+            const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (!t || t.length > 80) continue;
+            if (/^set up my environment$/i.test(t)) {
                 const r = el.getBoundingClientRect();
-                if (r.width > 80 && r.bottom <= cr.top + 4 && r.top > 40) {
+                if (r.width > 40 && r.height > 12 && r.height < 72 && r.bottom <= cr.top + 32 && r.top > 40) {
                     el.style.visibility = "hidden";
                     hiddenWelcomeNodes.add(el);
                 }
@@ -3464,6 +3666,7 @@
         const turnEl = document.createElement("div");
         turnEl.className = "gw-turn";
         turnEl.dataset.gwTurnId = String(t.id || "");
+        turnEl.dataset.gwStartedAt = String(Number(t.startedAt || t.id || 0));
         turnEl.dataset.afterHost = String(Number.isFinite(t.afterHostIndex) ? t.afterHostIndex : -1);
         turnEl.dataset.anchorText = String(t.afterHostText || "");
 
@@ -3908,7 +4111,8 @@
                     const wrap = document.createElement("div");
                     wrap.className = "gw-gen-img-card";
                     const imgEl = document.createElement("img");
-                    imgEl.src = `${BRIDGE_BASE}/gemini/media?path=${encodeURIComponent(im.path || "")}`;
+                    const tokQ = getBridgeToken() ? `&token=${encodeURIComponent(getBridgeToken())}` : "";
+                    imgEl.src = `${BRIDGE_BASE}/gemini/media?path=${encodeURIComponent(im.path || "")}${tokQ}`;
                     imgEl.alt = im.caption || im.name || "image";
                     imgEl.title = `Open ${im.path || ""}`;
                     imgEl.addEventListener("click", () => {
@@ -4103,13 +4307,16 @@
         for (const el of existingNodes) {
             if (!wantedIds.has(el.dataset.gwTurnId || "")) el.remove();
         }
+        const sortedList = Array.from(list).sort((a, b) => Number(a.startedAt || a.id || 0) - Number(b.startedAt || b.id || 0));
         const orderedNodes = [];
-        for (const t of list) {
+        for (const t of sortedList) {
             const key = String(t.id || "");
             let el = existingMap.get(key);
             const isNew = !el;
             if (!el) {
                 el = createTurnElement(t);
+            } else {
+                el.dataset.gwStartedAt = String(Number(t.startedAt || t.id || 0));
             }
             patchTurnElement(el, t, isNew && !t.pending);
             orderedNodes.push(el);
@@ -4117,8 +4324,13 @@
         if (interleaveInMsgList) {
             placeInterleavedTurns(container, orderedNodes);
         } else {
-            for (const el of orderedNodes) {
-                if (el.parentElement !== container) container.appendChild(el);
+            let expectedNext = null;
+            for (let i = orderedNodes.length - 1; i >= 0; i -= 1) {
+                const el = orderedNodes[i];
+                if (el.parentElement !== container || el.nextSibling !== expectedNext) {
+                    container.insertBefore(el, expectedNext);
+                }
+                expectedNext = el;
             }
         }
     };
@@ -4126,14 +4338,15 @@
     const normAnchorText = (el) => String((el && el.textContent) || "").replace(/\s+/g, " ").trim().slice(0, 80);
     const timelineCache = new Map(); // convId -> { items: [{ts, text}], fetchedAt, nativeSig }
     const timelineInFlight = new Set();
+    const timelineRetryTimers = new Map();
     let lastInterleaveSig = "";
 
-    const ensureConvTimeline = (cid, nativeSig = "") => {
+    const ensureConvTimeline = (cid, nativeSig = "", nativeCount = 0, force = false) => {
         if (!cid || cid === "new" || timelineInFlight.has(cid)) return;
         const cached = timelineCache.get(cid);
         const now = Date.now();
-        // Nếu danh sách tin nhắn gốc (nativeSig) vừa thay đổi -> lấy lại timeline ngay (tránh lệch thứ tự 4s)
-        if (cached && cached.nativeSig === nativeSig && (now - cached.fetchedAt) < 15000) return;
+        // Nếu danh sách tin nhắn gốc (nativeSig) vừa thay đổi -> lấy lại timeline ngay (tránh lệch thứ tự)
+        if (!force && cached && cached.nativeSig === nativeSig && (now - cached.fetchedAt) < 15000) return;
         timelineInFlight.add(cid);
         callBridge(`/gemini/conv-timeline?conversationId=${encodeURIComponent(cid)}`)
             .then((res) => {
@@ -4141,6 +4354,14 @@
                     timelineCache.set(cid, { items: res.items, fetchedAt: Date.now(), nativeSig });
                     if (getConvId() === cid) {
                         syncPlacement(false);
+                    }
+                    // Nếu DOM đã có tin nhắn Antigravity mới nhưng transcript.jsonl chưa kịp flush -> thử lại 1 lần sau 1.5s
+                    if (!force && nativeCount > res.items.length && !timelineRetryTimers.has(cid)) {
+                        const tmr = setTimeout(() => {
+                            timelineRetryTimers.delete(cid);
+                            if (getConvId() === cid) ensureConvTimeline(cid, nativeSig, nativeCount, true);
+                        }, 1500);
+                        timelineRetryTimers.set(cid, tmr);
                     }
                 }
             })
@@ -4188,11 +4409,11 @@
         const nativeNodes = getNativeMsgNodes(msgList);
         const cid = getConvId();
         const nativeSig = nativeNodes.length ? `${nativeNodes.length}:${normAnchorText(nativeNodes[nativeNodes.length - 1]).slice(0, 24)}` : "0";
-        if (nativeNodes.length) ensureConvTimeline(cid, nativeSig);
+        if (nativeNodes.length) ensureConvTimeline(cid, nativeSig, nativeNodes.length);
 
         const tlEntry = timelineCache.get(cid);
         const tlItems = (tlEntry && Array.isArray(tlEntry.items)) ? tlEntry.items : [];
-        const placeSig = `${cid}|${nativeSig}|${turnNodes.map((n) => n.dataset.gwTurnId || "").join(",")}|${tlEntry ? tlEntry.fetchedAt : 0}`;
+        const placeSig = `${cid}|${nativeSig}|${turnNodes.map((n) => `${n.dataset.gwTurnId || ""}:${n.dataset.gwStartedAt || ""}`).join(",")}|${tlEntry ? tlEntry.fetchedAt : 0}`;
         const allMounted = turnNodes.every((n) => n.parentElement === msgList);
         if (allMounted && placeSig === lastInterleaveSig) {
             syncNativeSpacers(msgList);
@@ -4200,34 +4421,76 @@
         }
         lastInterleaveSig = placeSig;
 
-        // Gán timestamp thực từ transcript.jsonl cho từng node Antigravity đang hiển thị trong DOM
+        // Khớp đơn điệu (forward monotonic) timestamp từ transcript.jsonl cho từng node Antigravity
+        let tlCursor = 0;
         const nativeWithTs = nativeNodes.map((el) => {
             const rawTxt = normAnchorText(el).toLowerCase();
-            // Bỏ tiền tố "you said " do Antigravity thêm vào accessible text
             const cleanTxt = rawTxt.replace(/^you said\s+/i, "");
             let ts = 0;
-            for (let i = tlItems.length - 1; i >= 0; i -= 1) {
-                const needle = tlItems[i].text.slice(0, 32).toLowerCase();
-                if (needle && needle.length >= 3 && (cleanTxt.startsWith(needle) || cleanTxt.includes(needle))) {
-                    ts = tlItems[i].ts;
+            for (let j = tlCursor; j < tlItems.length; j += 1) {
+                const needle = String(tlItems[j].text || "").slice(0, 32).toLowerCase();
+                if (needle && needle.length >= 2 && (cleanTxt.startsWith(needle) || cleanTxt.includes(needle))) {
+                    ts = Number(tlItems[j].ts) || 0;
+                    tlCursor = j + 1;
                     break;
                 }
             }
-            return { el, ts };
+            return { el, ts, cleanTxt };
         });
+
+        // Nếu số lượng node Antigravity khớp 1-1 với số mục transcript.jsonl -> bổ sung timestamp cho node còn thiếu (vd tin nhắn chỉ có ảnh/ngắn)
+        if (nativeWithTs.length === tlItems.length && tlItems.length > 0) {
+            for (let i = 0; i < nativeWithTs.length; i += 1) {
+                if (!nativeWithTs[i].ts && tlItems[i] && tlItems[i].ts) {
+                    nativeWithTs[i].ts = Number(tlItems[i].ts) || 0;
+                }
+            }
+        }
 
         const hasTimeline = nativeWithTs.some((n) => n.ts > 0);
         // Tìm node <h1 class="sr-only"> để luôn giữ ở đầu (không bao giờ chèn lên trước nó)
         const srOnly = Array.from(msgList.children).find((c) => c.classList && c.classList.contains("sr-only"));
-        const ordered = Array.from(turnNodes).sort((a, b) => Number(a.dataset.gwTurnId || 0) - Number(b.dataset.gwTurnId || 0));
+        const ordered = Array.from(turnNodes).sort((a, b) => {
+            const ta = Number(a.dataset.gwStartedAt || a.dataset.gwTurnId || 0);
+            const tb = Number(b.dataset.gwStartedAt || b.dataset.gwTurnId || 0);
+            return ta - tb;
+        });
+
+        // Tìm chỉ số neo (anchorIdx) của một turn Gemini Web dựa trên afterHostText / afterHostIndex lúc gửi
+        const resolveAnchorIdx = (node) => {
+            const rawIdx = Number(node.dataset.afterHost);
+            const anchorTxt = String(node.dataset.anchorText || "").trim();
+            if (anchorTxt && nativeWithTs.length) {
+                const needle = anchorTxt.replace(/^you said\s+/i, "").slice(0, 48).toLowerCase();
+                let bestIdx = -1;
+                let bestDist = Infinity;
+                const hintIdx = Number.isFinite(rawIdx) && rawIdx > 0 ? rawIdx - 1 : nativeWithTs.length - 1;
+                for (let i = 0; i < nativeWithTs.length; i += 1) {
+                    if (nativeWithTs[i].cleanTxt.includes(needle) || normAnchorText(nativeWithTs[i].el).toLowerCase().includes(needle)) {
+                        const dist = Math.abs(i - hintIdx);
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            bestIdx = i;
+                        }
+                    }
+                }
+                if (bestIdx >= 0) return bestIdx;
+            }
+            if (Number.isFinite(rawIdx)) {
+                if (rawIdx === 0) return -1; // Gửi trước mọi tin nhắn Antigravity
+                if (rawIdx > 0 && rawIdx <= nativeWithTs.length) return rawIdx - 1;
+            }
+            return null;
+        };
 
         const groups = new Map();
         for (const node of ordered) {
-            const turnTs = Number(node.dataset.gwTurnId || 0);
+            const turnTs = Number(node.dataset.gwStartedAt || node.dataset.gwTurnId || 0);
+            const anchorIdx = resolveAnchorIdx(node);
             let beforeEl = null;
             let placed = false;
 
-            // 1. Ưu tiên tuyệt đối: so khớp timestamp thực tế với dòng thời gian transcript.jsonl của Antigravity
+            // 1. Ưu tiên so khớp timestamp thực tế với dòng thời gian transcript.jsonl của Antigravity
             if (hasTimeline && turnTs > 1000000000000) {
                 for (let i = 0; i < nativeWithTs.length; i += 1) {
                     const n = nativeWithTs[i];
@@ -4238,35 +4501,28 @@
                     }
                 }
                 if (!placed) {
-                    beforeEl = null; // mới hơn tất cả tin nhắn Antigravity -> nằm ở cuối
+                    // Nếu có tin nhắn Antigravity mới hơn ở cuối nhưng chưa kịp ghi vào transcript.jsonl (ts === 0),
+                    // giữ nguyên turn Gemini Web ở đúng vị trí trước tin nhắn mới đó dựa theo anchorIdx
+                    if (anchorIdx !== null && anchorIdx + 1 < nativeWithTs.length && nativeWithTs[anchorIdx + 1].ts === 0) {
+                        beforeEl = nativeWithTs[anchorIdx + 1].el;
+                    } else {
+                        beforeEl = null; // mới hơn tất cả tin nhắn Antigravity -> nằm ở cuối
+                    }
                     placed = true;
                 }
             }
 
-            // 2. Fallback nếu chưa tải xong timeline: bám theo afterHostText
-            if (!placed) {
-                const anchorTxt = String(node.dataset.anchorText || "").trim();
-                if (anchorTxt && nativeNodes.length) {
-                    const needle = anchorTxt.slice(0, 48).toLowerCase();
-                    for (let i = nativeNodes.length - 1; i >= 0; i -= 1) {
-                        if (normAnchorText(nativeNodes[i]).toLowerCase().includes(needle)) {
-                            let nxt = nativeNodes[i].nextSibling;
-                            while (nxt && nxt.classList && nxt.classList.contains("gw-turn")) nxt = nxt.nextSibling;
-                            beforeEl = nxt || null;
-                            placed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 3. Fallback cuối: chèn đúng chỉ số DOM (không bao giờ chèn lên trước sr-only)
-            if (!placed) {
-                const rawIdx = Number(node.dataset.afterHost);
-                if (Number.isFinite(rawIdx) && rawIdx > 0 && rawIdx < nativeNodes.length) {
-                    beforeEl = nativeNodes[rawIdx];
+            // 2. Fallback nếu chưa có timeline: dùng anchorIdx (hỗ trợ cả trường hợp rawIdx === 0 đứng đầu trước tin nhắn Anti)
+            if (!placed && anchorIdx !== null) {
+                if (anchorIdx === -1 && nativeWithTs.length > 0) {
+                    beforeEl = nativeWithTs[0].el;
+                    placed = true;
+                } else if (anchorIdx >= 0 && anchorIdx + 1 < nativeWithTs.length) {
+                    beforeEl = nativeWithTs[anchorIdx + 1].el;
+                    placed = true;
                 } else {
                     beforeEl = null;
+                    placed = true;
                 }
             }
 
@@ -4278,18 +4534,15 @@
             groups.get(key).push(node);
         }
 
+        // Chèn ngược từng nhóm để KHÔNG gây DOM thrashing / nhảy thứ tự khi nhiều turn Gemini Web nằm cạnh nhau
         for (const [key, nodes] of groups.entries()) {
-            const targetAnchor = key === "__TAIL__" ? null : key;
-            for (const node of nodes) {
-                if (targetAnchor) {
-                    if (node.parentElement !== msgList || node.nextSibling !== targetAnchor) {
-                        msgList.insertBefore(node, targetAnchor);
-                    }
-                } else {
-                    if (node.parentElement !== msgList || node.nextSibling) {
-                        msgList.appendChild(node);
-                    }
+            let expectedNext = key === "__TAIL__" ? null : key;
+            for (let j = nodes.length - 1; j >= 0; j -= 1) {
+                const node = nodes[j];
+                if (node.parentElement !== msgList || node.nextSibling !== expectedNext) {
+                    msgList.insertBefore(node, expectedNext);
                 }
+                expectedNext = node;
             }
         }
         syncNativeSpacers(msgList);
@@ -4334,8 +4587,9 @@
         if (inlineTarget) {
             if (fallbackCanvas.classList.contains("open")) fallbackCanvas.classList.remove("open");
             lastFallbackGeom = "";
-            restoreWelcomeNodes();
+            const mainBody = document.querySelector('[data-main-content-body]') || document.querySelector('[data-testid="conversation-view"]');
             const msgList = inlineTarget.afterNode;
+            let isPureWeb = false;
             if (msgList && msgList.parentElement === inlineTarget.container) {
                 if (inlineThread.parentElement) inlineThread.remove();
                 const existing = Array.from(msgList.querySelectorAll(":scope > .gw-turn"));
@@ -4344,10 +4598,19 @@
                     return;
                 }
                 placeInterleavedTurns(msgList, existing);
-                const isPureWeb = getNativeMsgNodes(msgList).length === 0 && existing.length > 0;
+                isPureWeb = getNativeMsgNodes(msgList).length === 0 && existing.length > 0;
                 msgList.classList.toggle("gw-pure-web-list", isPureWeb);
             } else if (inlineThread.parentElement !== inlineTarget.container) {
                 inlineTarget.container.appendChild(inlineThread);
+            }
+            if (mainBody) {
+                if (isPureWeb) {
+                    hideWelcomeHeading(mainBody, composer);
+                } else {
+                    hideWelcomeHeading(mainBody, composer, { onlyEmptyState: true });
+                }
+            } else {
+                restoreWelcomeNodes();
             }
             if (scrollToBottom) {
                 requestAnimationFrame(() => {
@@ -4446,7 +4709,7 @@
     const callBridge = async (path, body) => {
         const res = await fetch(BRIDGE_BASE + path, {
             method: body === undefined ? "GET" : "POST",
-            headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+            headers: body === undefined ? bridgeHeaders() : bridgeHeaders({ "Content-Type": "application/json" }),
             body: body === undefined ? undefined : JSON.stringify(body),
         });
         const ct = (res.headers.get("content-type") || "").toLowerCase();
@@ -4958,6 +5221,8 @@
                             gotBusReply = true;
                             if (nextTxt && curTxt !== nextTxt && !curTxt.endsWith(nextTxt)) {
                                 turn.reply = curTxt ? `${curTxt}\n\n${nextTxt}` : nextTxt;
+                                turn.status = "Finishing...";
+                                persistTurns();
                                 dirty = true;
                             }
                         }
@@ -4971,6 +5236,7 @@
         };
 
         const pollTimer = setInterval(drainEvents, 420);
+        activePollTimer = pollTimer;
 
         try {
             const payload = {
@@ -5044,6 +5310,7 @@
             }
         } finally {
             clearInterval(pollTimer);
+            if (activePollTimer === pollTimer) activePollTimer = null;
             if (activeTurn === turn) {
                 busy = false;
                 activeTurn = null;
@@ -5094,6 +5361,26 @@
         callBridge("/gemini/new", { onlyIfRunning: true }).catch(() => {});
     };
 
+    const isOpaquePillWrapper = (el, stopAt) => {
+        if (!el || el === stopAt || el === document.body) return false;
+        try {
+            const cs = window.getComputedStyle(el);
+            const bg = cs.backgroundColor || "";
+            const m = bg.match(/rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)/i);
+            if (!m) return false;
+            const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+            const a = m[4] === undefined ? 1 : Number(m[4]);
+            if (a < 0.15) return false;
+            // Chặn gắn nút Gemini Web vào trong pill nền trắng/sáng (vd vỏ nút Voice/Live của Antigravity)
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (lum > 140) return true;
+            // Hoặc vỏ pill bo tròn đặc chỉ bọc riêng nút hành động
+            const br = parseFloat(cs.borderRadius) || 0;
+            if (br >= 14 && a >= 0.6 && el.children.length <= 4) return true;
+        } catch (_) {}
+        return false;
+    };
+
     const mountToggle = () => withMutationGuard(() => {
         const curCid = getConvId();
         if (!prevConvId) {
@@ -5120,7 +5407,22 @@
         if (!composer.contains(attachStrip)) {
             composer.insertBefore(attachStrip, composer.firstChild);
         }
-        if (composer.querySelector(`.${BTN_CLASS}`)) {
+        const existingBtn = composer.querySelector(`.${BTN_CLASS}`);
+        if (existingBtn) {
+            // Tự nhấc các nút ra ngoài nếu Antigravity đổi vỏ bọc sang nền trắng/pill đục
+            if (isOpaquePillWrapper(existingBtn.parentElement, composer)) {
+                let outer = existingBtn.parentElement;
+                while (outer.parentElement && outer.parentElement !== composer && isOpaquePillWrapper(outer.parentElement, composer)) {
+                    outer = outer.parentElement;
+                }
+                if (outer && outer.parentElement) {
+                    const existingAttach = composer.querySelector(`.${ATTACH_BTN_CLASS}`);
+                    const existingModel = composer.querySelector(`.${MODEL_BTN_CLASS}`);
+                    if (existingAttach) outer.parentElement.insertBefore(existingAttach, outer);
+                    outer.parentElement.insertBefore(existingBtn, outer);
+                    if (existingModel) outer.parentElement.insertBefore(existingModel, outer);
+                }
+            }
             syncHostModelButton();
             syncStopButton();
             return;
@@ -5128,8 +5430,13 @@
 
         const buttons = Array.from(composer.querySelectorAll("button"));
         const turboBtn = buttons.find((b) => /\b(turbo|fast|auto|planning)\b/i.test((b.textContent || "").trim()));
-        const anchor = turboBtn || buttons[buttons.length - 1];
+        let anchor = turboBtn || buttons[buttons.length - 1];
         if (!anchor || !anchor.parentElement) return;
+        // Leo ra ngoài bất kỳ wrapper pill nền sáng/đục nào (tránh nút Gemini Web bị bọc trong thanh nền trắng)
+        while (anchor.parentElement && anchor.parentElement !== composer && isOpaquePillWrapper(anchor.parentElement, composer)) {
+            anchor = anchor.parentElement;
+        }
+        if (!anchor.parentElement) return;
 
         const attachBtn = document.createElement("button");
         attachBtn.type = "button";
@@ -5479,6 +5786,10 @@
         clearTimeout(draftTimer);
         clearTimeout(historySaveTimer);
         clearTimeout(mountTimer);
+        if (activePollTimer) { clearInterval(activePollTimer); activePollTimer = null; }
+        if (recoveryPollTimer) { clearInterval(recoveryPollTimer); recoveryPollTimer = null; }
+        for (const tmr of timelineRetryTimers.values()) clearTimeout(tmr);
+        timelineRetryTimers.clear();
         if (mountRaf) cancelAnimationFrame(mountRaf);
         clearInterval(timeTicker);
         clearInterval(liveSecTicker);

@@ -566,11 +566,14 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
 
     async function uploadMediaToServer(file, fallbackName) {
       const base = window.__AGY_MEDIA_BASE_URL__ ? String(window.__AGY_MEDIA_BASE_URL__).replace(/\/+$/, '') : '';
+      const token = window.__AGY_MEDIA_TOKEN__ ? String(window.__AGY_MEDIA_TOKEN__) : '';
       if (!base) return null;
       try {
+        const headers = { 'Content-Type': file.type || 'application/octet-stream' };
+        if (token) headers['X-Agy-Token'] = token;
         const resp = await fetch(`${base}/upload?name=${encodeURIComponent(file.name || fallbackName)}`, {
           method: 'POST',
-          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          headers,
           body: file
         });
         if (resp.ok) {
@@ -1006,11 +1009,14 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       const isVideo = kind === 'video';
       const isAudio = kind === 'audio';
       const base = window.__AGY_MEDIA_BASE_URL__ ? String(window.__AGY_MEDIA_BASE_URL__).replace(/\/+$/, '') : '';
+      const token = window.__AGY_MEDIA_TOKEN__ ? String(window.__AGY_MEDIA_TOKEN__) : '';
       if (base && canonicalMediaKey(targetUrl).startsWith('user_media/')) {
         try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (token) headers['X-Agy-Token'] = token;
           const resp = await fetch(`${base}/delete_media`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ url: targetUrl })
           });
           if (resp.ok) {
@@ -1209,9 +1215,12 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
 
     (async () => {
       const base = window.__AGY_MEDIA_BASE_URL__ ? String(window.__AGY_MEDIA_BASE_URL__).replace(/\/+$/, '') : '';
+      const token = window.__AGY_MEDIA_TOKEN__ ? String(window.__AGY_MEDIA_TOKEN__) : '';
       if (!base) return;
       try {
-        const resp = await fetch(`${base}/user_media_list`);
+        const resp = await fetch(`${base}/user_media_list`, {
+          headers: token ? { 'X-Agy-Token': token } : undefined
+        });
         if (!resp.ok) return;
         const info = await resp.json();
         if (info && info.ok) {
