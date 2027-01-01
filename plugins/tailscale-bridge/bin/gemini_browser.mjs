@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -9,27 +9,150 @@ const WIN_CTL_SCRIPT = path.join(__dirname, "win_ctl.ps1");
 const GEMINI_URL = "https://gemini.google.com/app";
 const DEFAULT_CDP_PORT = 9333;
 
-function findChromeBinary() {
-  const local = process.env.LOCALAPPDATA || "";
-  const candidates = [
-    process.env.AGY_CHROME_PATH,
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    local && path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-    local && path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
-    "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
-    local && path.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-  ].filter(Boolean);
-  for (const p of candidates) {
+function queryWindowsAppPath(exeName) {
+  if (process.platform !== "win32") return null;
+  const keys = [
+    `HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`,
+    `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`,
+    `HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exeName}`,
+  ];
+  for (const key of keys) {
     try {
-      if (fs.statSync(p).isFile()) return p;
+      const out = execFileSync("reg.exe", ["query", key, "/ve"], {
+        encoding: "utf8",
+        timeout: 2000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const m = out.match(/REG_(?:SZ|EXPAND_SZ)\s+(.+)$/im);
+      if (m && m[1]) {
+        const cleaned = m[1].trim().replace(/^"(.*)"$/, "$1");
+        if (cleaned && fs.existsSync(cleaned) && fs.statSync(cleaned).isFile()) return cleaned;
+      }
     } catch {
       // skip
     }
   }
   return null;
+}
+
+function findInPath(names) {
+  const cmd = process.platform === "win32" ? "where.exe" : "which";
+  for (const name of names) {
+    try {
+      const out = execFileSync(cmd, [name], {
+        encoding: "utf8",
+        timeout: 2000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const first = String(out || "").split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+      if (first && fs.existsSync(first) && fs.statSync(first).isFile()) return first;
+    } catch {
+      // skip
+    }
+  }
+  return null;
+}
+
+function findChromeBinary() {
+  const envPath = (process.env.AGY_CHROME_PATH || "").trim().replace(/^"(.*)"$/, "$1");
+  if (envPath) {
+    try {
+      if (fs.statSync(envPath).isFile()) return envPath;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (process.platform === "win32") {
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = process.env.LOCALAPPDATA || "";
+    const candidates = [
+      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      local && path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf, "Google", "Chrome Beta", "Application", "chrome.exe"),
+      local && path.join(local, "Google", "Chrome SxS", "Application", "chrome.exe"),
+      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      local && path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      path.join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      local && path.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      local && path.join(local, "Chromium", "Application", "chrome.exe"),
+      path.join(pf, "Chromium", "Application", "chrome.exe"),
+      local && path.join(local, "Vivaldi", "Application", "vivaldi.exe"),
+      path.join(pf, "Vivaldi", "Application", "vivaldi.exe"),
+      local && path.join(local, "Programs", "Opera", "opera.exe"),
+    ].filter(Boolean);
+    for (const p of candidates) {
+      try {
+        if (fs.statSync(p).isFile()) return p;
+      } catch {
+        // skip
+      }
+    }
+    for (const exe of ["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe", "opera.exe"]) {
+      const regPath = queryWindowsAppPath(exe);
+      if (regPath) return regPath;
+    }
+    return findInPath(["chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"]);
+  }
+
+  if (process.platform === "darwin") {
+    const macCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+    ];
+    for (const p of macCandidates) {
+      try {
+        if (fs.statSync(p).isFile()) return p;
+      } catch {
+        // skip
+      }
+    }
+    return findInPath(["google-chrome", "chromium", "brave-browser", "microsoft-edge"]);
+  }
+
+  return findInPath([
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "vivaldi",
+  ]);
+}
+
+function cleanupStaleProfile(profileDir) {
+  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"]) {
+    try {
+      fs.rmSync(path.join(profileDir, name), { force: true });
+    } catch {
+      // ignore
+    }
+  }
+  if (process.platform !== "win32") return;
+  // Nếu còn process Chrome/Edge/Brave zombie giữ profileDir mà không mở CDP, dọn trước khi spawn
+  try {
+    const norm = profileDir.replace(/\//g, "\\").replace(/\\+$/, "").replace(/'/g, "''");
+    const ps = `$n='${norm}'.ToLowerInvariant(); Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe' OR Name='chromium.exe' OR Name='vivaldi.exe' OR Name='opera.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Replace('/','\\').ToLowerInvariant().Contains($n) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], {
+      timeout: 4000,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  } catch {
+    // ignore
+  }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -131,11 +254,50 @@ const GEMINI_INSPECT_EXPR = `(() => {
   ];
   const stopBtn = Array.from(document.querySelectorAll(stopSels.join(", "))).find(isVis) || null;
   const extractCleanText = (el) => {
+    if (!el) return "";
+    const STRIP_SEL = [
+      'model-thoughts',
+      '.thoughts-container',
+      '[data-test-id*="thought" i]',
+      '[data-testid*="thought" i]',
+      '[class*="thought-process" i]',
+      '[class*="thinking-" i]',
+      '.cdk-visually-hidden',
+      '.sr-only',
+      'mcp-tool-call',
+      'tool-call',
+      '[class*="tool-call" i]',
+      '[class*="tool_call" i]',
+      '[data-test-id*="tool" i]',
+      'button',
+      '[role="toolbar"]',
+      '[role="menu"]',
+      'svg',
+      'style',
+      'script'
+    ].join(', ');
+    const cleanCloneText = (node) => {
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll(STRIP_SEL).forEach((n) => n.remove());
+      return (clone.innerText || clone.textContent || "")
+        .replace(/^(?:Gemini\\s+(?:đã nói|said)\\s*)+/i, "")
+        .replace(/\\n{3,}/g, "\\n\\n")
+        .trim();
+    };
+    const mdNodes = Array.from(
+      el.querySelectorAll('message-content .markdown, .model-response-text .markdown, response-container .markdown, .markdown-main-panel')
+    ).filter((n) => !n.closest('model-thoughts, .thoughts-container, [data-test-id*="thought" i], [class*="thought" i]'));
+    if (mdNodes.length) {
+      const mdParts = mdNodes.map(cleanCloneText).filter(Boolean);
+      if (mdParts.length) return mdParts.join("\\n\\n").trim();
+    }
     const isNoiseChild = (child) => {
+      const tag = (child.tagName || "").toLowerCase();
+      if (tag.includes("thought") || tag.includes("tool")) return true;
       const txt = (child.innerText || child.textContent || "").trim();
       if (!txt) return true;
       if (/^(thumb_up|thumb_down|content_copy|more_horiz|share|volume_up)([\\s\\n]+(thumb_up|thumb_down|content_copy|more_horiz|share|volume_up))*$/i.test(txt)) return true;
-      if (/buildAntigravity\\s*Mcp/i.test(txt)) return true;
+      if (/buildAntigravity\\s*Mcp|custom_mcp__[a-f0-9]+:/i.test(txt)) return true;
       if (/keyboard_arrow_(down|up)/i.test(txt) && txt.length < 400) return true;
       if (child.querySelector('[aria-expanded]') && txt.length < 400) return true;
       return false;
@@ -143,22 +305,18 @@ const GEMINI_INSPECT_EXPR = `(() => {
     const kids = Array.from(el.children || []);
     const answerKids = kids.length > 1 ? kids.filter((c) => !isNoiseChild(c)) : [];
     const targets = answerKids.length ? answerKids : [el];
-    const parts = targets.map((tEl) => {
-      const clone = tEl.cloneNode(true);
-      clone.querySelectorAll('button, [role="toolbar"], [role="menu"], svg, style, script').forEach((n) => n.remove());
-      return (clone.innerText || clone.textContent || "").replace(/\\n{3,}/g, "\\n\\n").trim();
-    }).filter(Boolean);
+    const parts = targets.map(cleanCloneText).filter(Boolean);
     return parts.join("\\n\\n").trim();
   };
   const isPermissionText = (t) =>
-    /cho phép gemini sử dụng|allow gemini to use|xem xét quyền|review permissions|không cần hỏi lại|without asking again/i.test(t || "");
+    /cho phép gemini sử dụng|allow gemini to use|let gemini use|take action on this app|connect this mcp server|xem xét quyền|review permissions|không cần hỏi lại|without asking again/i.test(t || "");
   const isThinkingPlaceholder = (t) => {
     const s = (t || "").trim();
     if (!s) return false;
-    return /^(đang tư duy|thinking|đang suy nghĩ|show thinking|hiện quá trình tư duy|đang xử lý|generating|đang kết nối với antigravity.*)[\\s.…]*$/i.test(s) || /^[*•·.\\s…]+$/.test(s);
+    return /^(đang tư duy|thinking|đang suy nghĩ|show thinking|hiện quá trình tư duy|đang xử lý|generating|đang kết nối với antigravity.*|đang kiểm tra.*|khám phá các kỹ năng.*)[\\s.…]*$/i.test(s) || /^[*•·.\\s…]+$/.test(s);
   };
   const isToolLogGarbage = (t) =>
-    /buildAntigravity\\s*Mcp/i.test(t || "") || (/Antigravity\\s*Mcp/i.test(t || "") && (t.match(/Antigravity\\s*Mcp/gi) || []).length >= 2);
+    /buildAntigravity\\s*Mcp|custom_mcp__[a-f0-9]+:[a-z0-9_]+/i.test(t || "") || (/Antigravity\\s*Mcp/i.test(t || "") && (t.match(/Antigravity\\s*Mcp/gi) || []).length >= 2);
   let respEls = Array.from(document.querySelectorAll('section[data-test-id="model-response"], [data-testid="model-response"]'));
   if (!respEls.length) {
     respEls = Array.from(document.querySelectorAll('model-response'));
@@ -175,12 +333,12 @@ const GEMINI_INSPECT_EXPR = `(() => {
     return Array.from(root.querySelectorAll('button')).some((b) => {
       if (!isVis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
       const t = (b.innerText || b.getAttribute('aria-label') || '').trim();
-      return /^(luôn cho phép|cho phép|cho phép một lần|allow|always allow|allow once|xác nhận|confirm|approve|tiếp tục và cho phép)$/i.test(t);
+      return /^(luôn cho phép|cho phép|cho phép một lần|allow|always allow|allow once|xác nhận|confirm|approve|tiếp tục và cho phép|continue|connect|accept and continue)$/i.test(t);
     });
   };
   let permissionTool = "";
   const extractPermTool = (txt) => {
-    const m = String(txt || "").match(/(?:cho phép gemini sử dụng|allow gemini to use)\\s+([^?\\n]{1,60})/i);
+    const m = String(txt || "").match(/(?:cho phép gemini sử dụng|allow gemini to use|let gemini use)\\s+([^?\\n]{1,60})/i);
     return m ? m[1].trim() : "";
   };
   let permissionPrompt = false;
@@ -223,17 +381,11 @@ const GEMINI_INSPECT_EXPR = `(() => {
   const errorBanner = Array.from(document.querySelectorAll('[role="alert"], .error-message, snack-bar-container, simple-snack-bar'))
     .map((e) => (isVis(e) ? (e.innerText || "").trim() : ""))
     .find((t) => /đã xảy ra lỗi|something went wrong|không thể tạo phản hồi|unable to process|rate limit|quá nhiều yêu cầu|thử lại sau/i.test(t)) || "";
-  let lastText = "";
-  let validTailOffset = 0;
-  for (let i = respEls.length - 1; i >= Math.max(0, respEls.length - 3); i -= 1) {
-    const t = i === respEls.length - 1 ? lastRaw : extractCleanText(respEls[i]);
-    if (t && !isPermissionText(t) && !isThinkingPlaceholder(t) && !isToolLogGarbage(t)) {
-      lastText = t;
-      break;
-    }
-    validTailOffset += 1;
-  }
-  const responseCount = Math.max(0, respEls.length - validTailOffset);
+  // CHỈ đọc đúng phản hồi mới nhất (respEls[last]) — tuyệt đối KHÔNG lùi sang lượt cũ khi lượt mới đang suy nghĩ/reset web!
+  const rawRespCount = respEls.length;
+  const lastValid = Boolean(lastRaw && !isPermissionText(lastRaw) && !isThinkingPlaceholder(lastRaw) && !isToolLogGarbage(lastRaw));
+  const lastText = lastValid ? lastRaw : "";
+  const responseCount = lastValid ? rawRespCount : Math.max(0, rawRespCount - 1);
   const modeBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"]') ||
     Array.from(document.querySelectorAll('button')).find((b) => {
       const al = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -261,6 +413,7 @@ const GEMINI_INSPECT_EXPR = `(() => {
     detectedModel,
     hasModePills,
     isExistingConv,
+    rawRespCount,
     responseCount,
     lastText,
   };
@@ -446,28 +599,11 @@ export class GeminiBrowser {
     return this.hwnd;
   }
 
-  async setWindowVisible(visible, bounds = null) {
-    this.visible = Boolean(visible);
-    if (!(await this.cdpAlive())) return;
-    const x = Number.isFinite(bounds?.x) ? Math.round(bounds.x) : 140;
-    const y = Number.isFinite(bounds?.y) ? Math.round(bounds.y) : 70;
-    const w = Number.isFinite(bounds?.w) ? Math.max(360, Math.round(bounds.w)) : 1120;
-    const h = Number.isFinite(bounds?.h) ? Math.max(420, Math.round(bounds.h)) : 820;
-    if (process.platform === "win32") {
-      const hwnd = await this.resolveHwnd();
-      if (visible) {
-        const r = await this.win.send("SHOW", hwnd, x, y, w, h);
-        if (!r.startsWith("OK")) throw new Error(r);
-      } else {
-        const r = await this.win.send("HIDE", hwnd);
-        if (!r.startsWith("OK")) throw new Error(r);
-      }
-      return;
-    }
+  async setWindowVisibleViaCdp(visible, x, y, w, h) {
     const pages = await this.listPages();
     const target = pages[0];
     if (!target) return;
-    const ver = await fetch(`http://127.0.0.1:${this.port}/json/version`).then((r) => r.json());
+    const ver = await fetch(`http://127.0.0.1:${this.port}/json/version`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json());
     if (!ver.webSocketDebuggerUrl) return;
     await this.withSocket(ver.webSocketDebuggerUrl, async (send) => {
       const win = await send("Browser.getWindowForTarget", { targetId: target.id });
@@ -476,9 +612,41 @@ export class GeminiBrowser {
         windowId: win.windowId,
         bounds: visible
           ? { windowState: "normal", left: x, top: y, width: w, height: h }
-          : { windowState: "normal", left: -30000, top: -30000, width: 1080, height: 820 },
+          : { windowState: "minimized" },
       });
     });
+    if (visible && target.webSocketDebuggerUrl) {
+      await this.withSocket(target.webSocketDebuggerUrl, async (send) => {
+        await send("Page.bringToFront");
+      }).catch(() => {});
+    }
+  }
+
+  async setWindowVisible(visible, bounds = null) {
+    this.visible = Boolean(visible);
+    if (!(await this.cdpAlive())) return;
+    const x = Number.isFinite(bounds?.x) ? Math.round(bounds.x) : 140;
+    const y = Number.isFinite(bounds?.y) ? Math.round(bounds.y) : 70;
+    const w = Number.isFinite(bounds?.w) ? Math.max(360, Math.round(bounds.w)) : 1120;
+    const h = Number.isFinite(bounds?.h) ? Math.max(420, Math.round(bounds.h)) : 820;
+    if (process.platform === "win32") {
+      try {
+        const hwnd = await this.resolveHwnd();
+        if (visible) {
+          const r = await this.win.send("SHOW", hwnd, x, y, w, h);
+          if (!r.startsWith("OK")) throw new Error(r);
+        } else {
+          const r = await this.win.send("HIDE", hwnd);
+          if (!r.startsWith("OK")) throw new Error(r);
+        }
+        return;
+      } catch {
+        // Fallback sang CDP nếu win_ctl.ps1 / WMI / HWND lỗi (AV chặn PS, trình duyệt khác, v.v.)
+        await this.setWindowVisibleViaCdp(visible, x, y, w, h);
+        return;
+      }
+    }
+    await this.setWindowVisibleViaCdp(visible, x, y, w, h);
   }
 
   async launch({ visible = false, bounds = null } = {}) {
@@ -498,12 +666,20 @@ export class GeminiBrowser {
 
     const bin = findChromeBinary();
     if (!bin) {
-      throw new Error("Không tìm thấy Chrome / Edge / Brave trên máy.");
+      throw new Error(
+        "Chrome / Edge / Brave not found. Install Chrome or set AGY_CHROME_PATH to your browser executable."
+      );
     }
 
     fs.mkdirSync(this.profileDir, { recursive: true });
+    cleanupStaleProfile(this.profileDir);
     this.visible = Boolean(visible);
     this.hwnd = null;
+
+    const bx = Number.isFinite(bounds?.x) ? Math.round(bounds.x) : 140;
+    const by = Number.isFinite(bounds?.y) ? Math.round(bounds.y) : 70;
+    const bw = Number.isFinite(bounds?.w) ? Math.max(360, Math.round(bounds.w)) : 1120;
+    const bh = Number.isFinite(bounds?.h) ? Math.max(420, Math.round(bounds.h)) : 820;
 
     const args = [
       `--user-data-dir=${this.profileDir}`,
@@ -518,29 +694,44 @@ export class GeminiBrowser {
       "--disable-domain-reliability",
       "--disable-sync",
       "--metrics-recording-only",
-      visible ? "--window-position=140,70" : "--window-position=-30000,-30000",
-      "--window-size=1120,820",
+      visible ? `--window-position=${bx},${by}` : "--window-position=-30000,-30000",
+      `--window-size=${bw},${bh}`,
       "--new-window",
       GEMINI_URL,
     ];
 
+    let spawnErr = null;
+    let earlyExit = null;
     const child = spawn(bin, args, {
       detached: true,
       stdio: "ignore",
       windowsHide: !visible,
     });
+    child.on("error", (err) => {
+      spawnErr = err;
+    });
+    child.on("exit", (code, signal) => {
+      earlyExit = { code, signal };
+    });
     child.unref();
     this.proc = child;
 
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 50; i += 1) {
       await sleep(300);
+      if (spawnErr) break;
       if (await this.cdpAlive()) break;
+      if (earlyExit && i >= 6) break;
     }
     if (!(await this.cdpAlive())) {
-      throw new Error("Không thể khởi động Chrome với cổng debug 127.0.0.1:" + this.port);
+      const detail = spawnErr
+        ? spawnErr.message
+        : earlyExit
+          ? `process exited early (code=${earlyExit.code}, signal=${earlyExit.signal})`
+          : `CDP port 127.0.0.1:${this.port} did not respond`;
+      throw new Error(`Failed to launch browser (${path.basename(bin)}): ${detail}`);
     }
 
-    // Gắn Win32 HWND và đặt đúng trạng thái ẩn/hiện thật (ưu tiên ẩn tuyệt đối khi visible=false)
+    // Gắn Win32 HWND và đặt đúng trạng thái ẩn/hiện thật (tự fallback CDP nếu win_ctl lỗi)
     try {
       await this.setWindowVisible(visible, bounds);
     } catch {
@@ -548,7 +739,7 @@ export class GeminiBrowser {
       await this.setWindowVisible(visible, bounds).catch(() => {});
     }
 
-    await sleep(600);
+    await sleep(450);
     return await this.status();
   }
 
@@ -1399,6 +1590,7 @@ export class GeminiBrowser {
     const onStatus = typeof opts === "object" && typeof opts.onStatus === "function" ? opts.onStatus : () => {};
     const hasBusReply = typeof opts === "object" && typeof opts.hasBusReply === "function" ? opts.hasBusReply : () => false;
     const hasRecentToolActivity = typeof opts === "object" && typeof opts.hasRecentToolActivity === "function" ? opts.hasRecentToolActivity : () => false;
+    const hadToolActivityInTurn = typeof opts === "object" && typeof opts.hadToolActivityInTurn === "function" ? opts.hadToolActivityInTurn : () => false;
 
     const attachments = Array.isArray(opts?.attachments)
       ? opts.attachments.filter((p) => typeof p === "string" && p.trim() && fs.existsSync(p))
@@ -1457,8 +1649,11 @@ export class GeminiBrowser {
         };
       }
 
+      const normReplyCmp = (s) => String(s || "").replace(/\s+/g, " ").trim();
+      const prevRawCount = before.rawRespCount || before.responseCount || 0;
       const prevCount = before.responseCount || 0;
       const prevText = before.lastText || "";
+      const prevTextNorm = normReplyCmp(prevText);
 
       await this.withSocket(page.webSocketDebuggerUrl, async (send) => {
         await send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
@@ -1643,7 +1838,7 @@ export class GeminiBrowser {
                     await this.setWindowVisible(true).catch(() => {});
                   }
                   const toolLabel = cur.permissionTool ? ` (${cur.permissionTool})` : "";
-                  onStatus(`Gemini Web đang hỏi quyền MCP${toolLabel} — bấm 'Luôn cho phép' trên Chrome (sẽ tự ẩn lại ngay sau khi bấm)`);
+                  onStatus(`Gemini Web needs MCP approval${toolLabel} — click 'Always allow' in Chrome (will auto-hide after)`);
                 }
                 stableTicks = 0;
                 continue;
@@ -1657,8 +1852,19 @@ export class GeminiBrowser {
               }
 
               const toolActive = hasRecentToolActivity();
-              const changed = (cur.responseCount || 0) > prevCount || (cur.lastText && cur.lastText !== prevText);
-              if (cur.generating || changed || toolActive) sawActivity = true;
+              const hadTools = hadToolActivityInTurn();
+              const curRawCount = cur.rawRespCount || cur.responseCount || 0;
+              const curTextNorm = normReplyCmp(cur.lastText || "");
+              const isDupOfPrev = Boolean(
+                prevTextNorm &&
+                curTextNorm &&
+                (curTextNorm === prevTextNorm ||
+                  (prevTextNorm.length >= 40 && (curTextNorm.includes(prevTextNorm) || prevTextNorm.includes(curTextNorm))))
+              );
+              // Chỉ coi là phản hồi mới khi thực sự có node model-response mới (curRawCount > prevRawCount) và không trùng nội dung lượt cũ
+              const hasNewRespNode = curRawCount > prevRawCount || (prevRawCount === 0 && curRawCount > 0);
+              const changed = Boolean(cur.lastText) && !isDupOfPrev && (hasNewRespNode || (cur.responseCount || 0) > prevCount);
+              if (cur.generating || changed || hasNewRespNode || toolActive || hadTools) sawActivity = true;
 
               if (cur.errorText && !cur.generating && !toolActive) {
                 errorTicks += 1;
@@ -1694,25 +1900,40 @@ export class GeminiBrowser {
                 };
               }
 
-              const neededStable = toolActive ? 5 : 3;
+              // Nếu lượt này đã gọi tool MCP nhưng chưa nhận send_message, chờ đủ lâu (8 tick ~5.2s) sau khi ngừng generate để không bao giờ nuốt báo cáo send_message
+              const neededStable = (hadTools || toolActive) ? 8 : 3;
+              // Nếu trang web bị reset/reload giữa lúc suy nghĩ (curRawCount <= prevRawCount và không còn latestReply hợp lệ), tiếp tục đợi thay vì chốt nhầm lượt cũ
+              if (curRawCount <= prevRawCount && prevRawCount > 0 && !changed) {
+                stableTicks = 0;
+                if (hadTools || toolActive || cur.generating) {
+                  emptyIdleTicks = 0;
+                }
+                continue;
+              }
               if (changed) {
                 emptyIdleTicks = 0;
                 if (cur.lastText === latestReply && !cur.generating) {
                   stableTicks += 1;
                   if (stableTicks >= neededStable) {
+                    if (hasBusReply()) {
+                      return { ok: true, reply: "", viaBus: true, url: cur.url };
+                    }
                     return { ok: true, reply: latestReply, url: cur.url };
                   }
                 } else {
                   latestReply = cur.lastText || "";
                   stableTicks = 0;
                 }
-              } else if (sawActivity && !cur.generating && latestReply) {
+              } else if (sawActivity && !cur.generating && latestReply && hasNewRespNode) {
                 emptyIdleTicks = 0;
                 stableTicks += 1;
                 if (stableTicks >= neededStable) {
+                  if (hasBusReply()) {
+                    return { ok: true, reply: "", viaBus: true, url: cur.url };
+                  }
                   return { ok: true, reply: latestReply, url: cur.url };
                 }
-              } else if (sawActivity && !cur.generating && !latestReply && !toolActive && !cur.permissionPrompt) {
+              } else if (sawActivity && !cur.generating && !latestReply && !toolActive && !hadTools && !cur.permissionPrompt) {
                 emptyIdleTicks += 1;
                 if (emptyIdleTicks >= 12) {
                   return {

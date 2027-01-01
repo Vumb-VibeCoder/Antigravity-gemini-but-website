@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,22 +13,36 @@ function writeJsonStdout(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-function maybeRefreshRuntimeEnv() {
+function maybeRefreshRuntimeEnv(input = {}) {
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!lsAddress || !csrfToken) return;
+  const wsCandidate = String(
+    input.workspaceDir || input.cwd || process.env.AGY_WORKSPACE_DIR || ""
+  ).trim();
+  if (!lsAddress && !csrfToken && !wsCandidate) return;
   try {
     let cur = {};
     try { cur = JSON.parse(fs.readFileSync(RUNTIME_ENV_PATH, "utf8")); } catch {}
-    if (cur.ANTIGRAVITY_LS_ADDRESS === lsAddress && cur.ANTIGRAVITY_CSRF_TOKEN === csrfToken) return;
+    const nextLs = lsAddress || cur.ANTIGRAVITY_LS_ADDRESS || "";
+    const nextCsrf = csrfToken || cur.ANTIGRAVITY_CSRF_TOKEN || "";
+    const nextProj = process.env.ANTIGRAVITY_PROJECT_ID || cur.ANTIGRAVITY_PROJECT_ID || "";
+    const nextWs = wsCandidate || cur.AGY_WORKSPACE_DIR || os.homedir();
+    if (
+      cur.ANTIGRAVITY_LS_ADDRESS === nextLs &&
+      cur.ANTIGRAVITY_CSRF_TOKEN === nextCsrf &&
+      cur.ANTIGRAVITY_PROJECT_ID === nextProj &&
+      cur.AGY_WORKSPACE_DIR === nextWs
+    ) return;
     const next = {
-      ANTIGRAVITY_LS_ADDRESS: lsAddress,
-      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
-      ANTIGRAVITY_PROJECT_ID: process.env.ANTIGRAVITY_PROJECT_ID || cur.ANTIGRAVITY_PROJECT_ID || "",
-      AGY_WORKSPACE_DIR: process.env.AGY_WORKSPACE_DIR || cur.AGY_WORKSPACE_DIR || "D:\\antigravity-custom-theme-mod",
+      ...cur,
+      ANTIGRAVITY_LS_ADDRESS: nextLs,
+      ANTIGRAVITY_CSRF_TOKEN: nextCsrf,
+      ANTIGRAVITY_PROJECT_ID: nextProj,
+      AGY_WORKSPACE_DIR: nextWs,
+      ...(wsCandidate ? { workspaceSyncedByIde: true } : {}),
       updatedAt: new Date().toISOString(),
     };
-    const tmp = `${RUNTIME_ENV_PATH}.tmp`;
+    const tmp = `${RUNTIME_ENV_PATH}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
     fs.renameSync(tmp, RUNTIME_ENV_PATH);
   } catch {
@@ -85,7 +100,7 @@ function main() {
     return;
   }
 
-  maybeRefreshRuntimeEnv();
+  maybeRefreshRuntimeEnv(input);
 
   const convId = String(input.conversationId || "").trim();
   if (!convId || !/^[a-f0-9-]{8,64}$/i.test(convId)) {

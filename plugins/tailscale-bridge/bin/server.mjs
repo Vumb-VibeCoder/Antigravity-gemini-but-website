@@ -14,6 +14,7 @@ import {
   readAntigravityTranscript,
   readAntigravityTimeline,
   createEmptyConversation,
+  deleteConversations,
   discoverInstalledSkills,
   beginTurnCheckpoint,
   getTurnDiff,
@@ -24,6 +25,11 @@ import {
   buildAutoRulesSummary,
   loadPolicy,
   savePolicy,
+  addExternalMcpToAllowlist,
+  removeExternalMcpFromAllowlist,
+  discoverExternalMcpServers,
+  sanitizeServerInfo,
+  killAllExternalMcp,
   resolveInteractivePrompt,
   cancelAllInteractivePrompts,
   listPendingPrompts,
@@ -34,7 +40,24 @@ import {
   updateLiveIdeContext,
   getLiveIdeContext,
   getDiagnosticsCache,
+  readRuntimeEnv,
+  findProjectRootFromFile,
+  setActiveWorkspaceDir,
 } from "./agy_tools.mjs";
+import {
+  DEFAULT_AISTUDIO_BASE_URL,
+  DEFAULT_AISTUDIO_MODELS,
+  VALID_ICON_PRESETS,
+  listSanitizedAiStudioProfiles,
+  getAiStudioProfileById,
+  sanitizeAiStudioProfile,
+  saveAiStudioProfile,
+  deleteAiStudioProfile,
+  listAiStudioModels,
+  runAiStudioChatTurn,
+  clearAiStudioConversation,
+  abortActiveAiStudioTurn,
+} from "./aistudio_client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_DIR = path.resolve(__dirname, "..");
@@ -42,7 +65,21 @@ const BRAIN_ROOT = path.join(os.homedir(), ".gemini", "antigravity", "brain");
 const STATE_PATH = path.join(PLUGIN_DIR, "state.json");
 const CHAT_HISTORY_PATH = path.join(PLUGIN_DIR, "chat_history.json");
 const UPLOADS_TMP_DIR = path.join(PLUGIN_DIR, "uploads_tmp");
-const WORKSPACE_DIR = process.env.AGY_WORKSPACE_DIR || "D:\\antigravity-custom-theme-mod";
+function getWorkspaceDir() {
+  return readRuntimeEnv(PLUGIN_DIR).workspaceDir;
+}
+function syncWorkspaceFromContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return null;
+  const explicit = typeof ctx.workspaceDir === "string" && ctx.workspaceDir.trim() ? ctx.workspaceDir.trim() : "";
+  const candidate = explicit || findProjectRootFromFile(ctx.activeFile || "");
+  if (!candidate) return null;
+  const prev = getWorkspaceDir();
+  const next = setActiveWorkspaceDir(PLUGIN_DIR, candidate, { source: "ide" });
+  if (next && next !== prev) {
+    logHttp("WORKSPACE", "auto-sync", 200, `${prev} -> ${next}`);
+  }
+  return next;
+}
 const HTTP_LOG_PATH = path.join(PLUGIN_DIR, "http.log");
 const CHROME_PROFILE_DIR = path.join(PLUGIN_DIR, "chrome-profile");
 const APP_URI = "ui://tailscale-bridge/app.html";
@@ -113,28 +150,48 @@ function loadState() {
 
 const BUS_EPOCH = crypto.randomBytes(6).toString("hex");
 const busEvents = [];
+const sseClients = new Set();
 let busSeq = 0;
 let currentActiveTurnId = "";
+let lastClosedTurnId = "";
+let lastClosedTurnAt = 0;
 
 function emitBusEvent(kind, payload = {}) {
+  let resolvedTurnId = String(payload.turnId || currentActiveTurnId || "");
+  if (!resolvedTurnId && kind === "assistant" && lastClosedTurnId && Date.now() - lastClosedTurnAt < 120000) {
+    resolvedTurnId = lastClosedTurnId;
+  }
   const ev = {
     id: ++busSeq,
     epoch: BUS_EPOCH,
-    turnId: String(payload.turnId || currentActiveTurnId || ""),
+    turnId: resolvedTurnId,
     kind,
     timestamp: Date.now(),
     ...payload,
   };
   busEvents.push(ev);
   if (busEvents.length > 200) busEvents.shift();
+  if (sseClients.size) {
+    const chunk = `data: ${JSON.stringify(ev)}\n\n`;
+    for (const client of sseClients) {
+      if (client.turnId && String(ev.turnId || "") !== client.turnId) continue;
+      try {
+        client.res.write(chunk);
+      } catch {
+        sseClients.delete(client);
+        if (client.pingTimer) clearInterval(client.pingTimer);
+      }
+    }
+  }
   return ev;
 }
 
 function buildMcpInitializeInstructions() {
-  const rawRules = buildAutoRulesSummary(WORKSPACE_DIR) || "";
+  const wsDir = getWorkspaceDir();
+  const rawRules = buildAutoRulesSummary(wsDir) || "";
   const trimmedRules = rawRules.length > 900 ? rawRules.slice(0, 900) + "\n...(gọi read_rules để xem đầy đủ)" : rawRules;
   return [
-    `Antigravity Local MCP Server (workspace: ${WORKSPACE_DIR}).`,
+    `Antigravity Local MCP Server (workspace: ${wsDir}).`,
     "",
     "QUY TẮC CỐT LÕI:",
     "1. Luôn gửi câu trả lời cuối cùng vào Antigravity qua tool `send_message` (trả lời trực tiếp, không chép lại câu hỏi). Định dạng mã/lệnh/biến bằng `` `code` `` và gắn link tệp dạng `[tên_file](file:///đường_dẫn_tuyệt_đối)`. Tránh dán URL `http://127.0.0.1` trực tiếp trong `send_message`.",
@@ -267,7 +324,7 @@ function saveIncomingAttachments(rawAttachments) {
 
 function listWorkspaceFiles(query = "", limit = 30) {
   const q = String(query || "").trim().toLowerCase();
-  const root = WORKSPACE_DIR;
+  const root = getWorkspaceDir();
   if (!fs.existsSync(root)) return [];
   const results = [];
   const stack = [""];
@@ -304,7 +361,7 @@ function listWorkspaceFiles(query = "", limit = 30) {
 function resolveWorkspaceFile(candidate) {
   const raw = String(candidate || "").trim().replace(/^@+/, "").replace(/^["'`]+|["'`]+$/g, "");
   if (!raw || raw.length > 260) return null;
-  const root = path.resolve(WORKSPACE_DIR);
+  const root = path.resolve(getWorkspaceDir());
   const direct = path.resolve(root, raw);
   if (direct.startsWith(root + path.sep) || direct === root) {
     try {
@@ -352,7 +409,7 @@ function buildMentionContextBlock(message, explicitMentions, extra = {}) {
       const tb = getTerminalBuffer(60);
       const domTerm = String(extra?.ideContext?.terminalText || getLiveIdeContext().terminalText || "").trim();
       const body = tb.lines.length ? tb.lines.join("\n").slice(0, 3500) : (domTerm ? domTerm.slice(0, 3500) : "(chưa có log terminal)");
-      specialBlocks.push(`--- @terminal (cwd: ${tb.cwd || WORKSPACE_DIR}) ---\n${body}`);
+      specialBlocks.push(`--- @terminal (cwd: ${tb.cwd || getWorkspaceDir()}) ---\n${body}`);
     } else if (low === "problems") {
       seenSpecial.add(low);
       const probs = Array.isArray(extra?.ideContext?.problems) ? extra.ideContext.problems : [];
@@ -369,20 +426,21 @@ function buildMentionContextBlock(message, explicitMentions, extra = {}) {
     } else if (low === "git") {
       seenSpecial.add(low);
       try {
-        const st = execFileSync("git", ["status", "--short"], { cwd: WORKSPACE_DIR, timeout: 4000, windowsHide: true }).toString("utf8").trim();
-        const df = execFileSync("git", ["diff", "--stat"], { cwd: WORKSPACE_DIR, timeout: 4000, windowsHide: true }).toString("utf8").trim();
-        specialBlocks.push(`--- @git (${WORKSPACE_DIR}) ---\n${st || "(working tree clean)"}${df ? "\n\n" + df : ""}`);
+        const wsDir = getWorkspaceDir();
+        const st = execFileSync("git", ["status", "--short"], { cwd: wsDir, timeout: 4000, windowsHide: true }).toString("utf8").trim();
+        const df = execFileSync("git", ["diff", "--stat"], { cwd: wsDir, timeout: 4000, windowsHide: true }).toString("utf8").trim();
+        specialBlocks.push(`--- @git (${wsDir}) ---\n${st || "(working tree clean)"}${df ? "\n\n" + df : ""}`);
       } catch {
         specialBlocks.push("--- @git ---\n(không đọc được trạng thái git)");
       }
     } else if (low === "rules") {
       seenSpecial.add(low);
-      const rSum = buildAutoRulesSummary(WORKSPACE_DIR);
+      const rSum = buildAutoRulesSummary(getWorkspaceDir());
       specialBlocks.push(`--- @rules ---\n${rSum || "(không có file luật AGENTS.md / GEMINI.md)"}`);
     } else if (low === "mcp") {
       seenSpecial.add(low);
       const names = REMOTE_MCP_TOOLS.map((t) => t.name).join(", ");
-      const pol = loadPolicy(PLUGIN_DIR, WORKSPACE_DIR);
+      const pol = loadPolicy(PLUGIN_DIR, getWorkspaceDir());
       specialBlocks.push(`--- @mcp (antigravity-mcp · ${REMOTE_MCP_TOOLS.length} tools · policy=${pol.mode}) ---\n${names}`);
     } else if (low === "conv" || low === "conversation" || low.startsWith("conv:")) {
       seenSpecial.add(low);
@@ -506,7 +564,7 @@ function normalizeMountPath(p) {
 }
 
 const state = loadState();
-initSchedules(PLUGIN_DIR, WORKSPACE_DIR, emitBusEvent);
+initSchedules(PLUGIN_DIR, getWorkspaceDir(), emitBusEvent);
 let bridgeServer = null;
 let bridgeRunning = false;
 let bridgeError = null;
@@ -1155,6 +1213,7 @@ function startBridgeServer() {
               mcpAlias: state.mcpAlias,
               geminiModel: state.geminiModel,
               geminiEffort: state.geminiEffort,
+              aiStudioProfiles: listSanitizedAiStudioProfiles(PLUGIN_DIR),
               busSeq,
               busEpoch: BUS_EPOCH,
               tailscale: lastTailscaleHealth,
@@ -1163,9 +1222,33 @@ function startBridgeServer() {
           if (req.method === "POST" && route === "/gemini/model") {
             const raw = await readBody(req);
             const payload = raw ? JSON.parse(raw) : {};
+            const reqModel = String(payload.model || "").trim();
+            if (reqModel.toLowerCase().startsWith("aistudio:")) {
+              const prof = getAiStudioProfileById(PLUGIN_DIR, reqModel);
+              if (!prof) {
+                return sendJson(res, 404, { ok: false, error: "Không tìm thấy cấu hình Google AI Studio này." });
+              }
+              const validAsEfforts = ["off", "low", "medium", "high"];
+              const reqEff = String(payload.effort || "").toLowerCase();
+              const nextEff = validAsEfforts.includes(reqEff) ? reqEff : prof.thinkingEffort;
+              if (reqEff && validAsEfforts.includes(reqEff) && reqEff !== prof.thinkingEffort) {
+                saveAiStudioProfile(PLUGIN_DIR, { id: prof.id, thinkingEffort: nextEff });
+              }
+              state.geminiModel = `aistudio:${prof.id}`;
+              state.geminiEffort = nextEff;
+              saveState(state);
+              return sendJson(res, 200, {
+                ok: true,
+                provider: "aistudio",
+                geminiModel: state.geminiModel,
+                geminiEffort: state.geminiEffort,
+                profile: sanitizeAiStudioProfile({ ...prof, thinkingEffort: nextEff }),
+                aiStudioProfiles: listSanitizedAiStudioProfiles(PLUGIN_DIR),
+              });
+            }
             const validModels = ["neon", "helium", "neon_task", "helium_task"];
-            const model = validModels.includes(String(payload.model || "").toLowerCase())
-              ? String(payload.model).toLowerCase()
+            const model = validModels.includes(reqModel.toLowerCase())
+              ? reqModel.toLowerCase()
               : "helium";
             const isTask = model.endsWith("_task");
             const effort = isTask
@@ -1200,6 +1283,47 @@ function startBridgeServer() {
               saveChatHistory(payload.turnsByConv);
             }
             return sendJson(res, 200, { ok: true });
+          }
+          if (req.method === "GET" && route === "/gemini/events/stream") {
+            const u = new URL(req.url || "/", "http://127.0.0.1");
+            const reqEpoch = u.searchParams.get("epoch") || "";
+            const reqTurnId = u.searchParams.get("turnId") || "";
+            const rawSince = Number(u.searchParams.get("since") || "0") || 0;
+            const since = (reqEpoch && reqEpoch !== BUS_EPOCH) ? 0 : rawSince;
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-store",
+              Connection: "keep-alive",
+              "X-Accel-Buffering": "no",
+              "X-Content-Type-Options": "nosniff",
+              ...corsHeadersFor(req),
+            });
+            res.write(`event: meta\ndata: ${JSON.stringify({ epoch: BUS_EPOCH, seq: busSeq, busy: geminiBrowser.busy })}\n\n`);
+            const missed = busEvents.filter((e) => {
+              if (e.id <= since) return false;
+              if (reqTurnId) return String(e.turnId || "") === reqTurnId;
+              return true;
+            });
+            for (const ev of missed) {
+              res.write(`data: ${JSON.stringify(ev)}\n\n`);
+            }
+            const client = { res, turnId: reqTurnId, pingTimer: null };
+            client.pingTimer = setInterval(() => {
+              try {
+                res.write(": ping\n\n");
+              } catch {
+                clearInterval(client.pingTimer);
+                sseClients.delete(client);
+              }
+            }, 15_000);
+            sseClients.add(client);
+            const cleanup = () => {
+              clearInterval(client.pingTimer);
+              sseClients.delete(client);
+            };
+            req.on("close", cleanup);
+            res.on("close", cleanup);
+            return;
           }
           if (req.method === "GET" && route === "/gemini/events") {
             const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -1271,6 +1395,15 @@ function startBridgeServer() {
           if (req.method === "POST" && route === "/gemini/new") {
             const raw = await readBody(req);
             const payload = raw ? JSON.parse(raw) : {};
+            clearAiStudioConversation(payload.conversationId || "");
+            if (String(state.geminiModel || "").startsWith("aistudio:")) {
+              return sendJson(res, 200, {
+                ok: true,
+                provider: "aistudio",
+                geminiModel: state.geminiModel,
+                geminiEffort: state.geminiEffort,
+              });
+            }
             const st = await geminiBrowser.newChat({ onlyIfRunning: Boolean(payload.onlyIfRunning) });
             if (st && st.running && !st.skipped && st.ready) {
               await geminiBrowser.selectModel(state.geminiModel, state.geminiEffort).catch(() => {});
@@ -1284,8 +1417,9 @@ function startBridgeServer() {
           if (req.method === "POST" && route === "/gemini/stop") {
             const cancelledPrompts = cancelAllInteractivePrompts();
             const killedProcs = killAllActiveSubprocesses();
+            const abortedAiStudio = abortActiveAiStudioTurn();
             const st = await geminiBrowser.stop();
-            return sendJson(res, 200, { ...st, cancelledPrompts, killedProcs });
+            return sendJson(res, 200, { ...st, cancelledPrompts, killedProcs, abortedAiStudio });
           }
           if (req.method === "POST" && route === "/gemini/create-conv") {
             const raw = await readBody(req);
@@ -1298,6 +1432,27 @@ function startBridgeServer() {
               logHttp("POST", "/gemini/create-conv", 500, String(created?.error || "failed"));
             }
             return sendJson(res, 200, created);
+          }
+          if (req.method === "POST" && route === "/gemini/delete-convs") {
+            const raw = await readBody(req);
+            const payload = raw ? JSON.parse(raw) : {};
+            const ids = Array.isArray(payload.conversationIds) ? payload.conversationIds : [];
+            const result = await deleteConversations(PLUGIN_DIR, ids);
+            if (result && Array.isArray(result.deleted) && result.deleted.length) {
+              const hist = loadChatHistory();
+              let changedHist = false;
+              for (const cid of result.deleted) {
+                if (Object.prototype.hasOwnProperty.call(hist, cid)) {
+                  delete hist[cid];
+                  changedHist = true;
+                }
+              }
+              if (changedHist) saveChatHistory(hist);
+            }
+            if (!result || !result.ok) {
+              logHttp("POST", "/gemini/delete-convs", 500, String(result?.error || "failed"));
+            }
+            return sendJson(res, 200, result);
           }
           if (req.method === "POST" && route === "/gemini/draft") {
             const raw = await readBody(req);
@@ -1319,25 +1474,99 @@ function startBridgeServer() {
             const u = new URL(req.url || "/", "http://127.0.0.1");
             const q = u.searchParams.get("q") || "";
             const limit = Number(u.searchParams.get("limit") || "25") || 25;
-            return sendJson(res, 200, { ok: true, files: listRichMentions(q, limit), workspaceDir: WORKSPACE_DIR });
+            return sendJson(res, 200, { ok: true, files: listRichMentions(q, limit), workspaceDir: getWorkspaceDir() });
           }
           if (req.method === "GET" && route === "/gemini/policy") {
-            return sendJson(res, 200, { ok: true, policy: loadPolicy(PLUGIN_DIR, WORKSPACE_DIR) });
+            return sendJson(res, 200, { ok: true, policy: loadPolicy(PLUGIN_DIR, getWorkspaceDir()) });
           }
           if (req.method === "POST" && route === "/gemini/policy") {
             const raw = await readBody(req);
             const payload = raw ? JSON.parse(raw) : {};
-            const next = savePolicy(PLUGIN_DIR, payload, WORKSPACE_DIR);
+            const next = savePolicy(PLUGIN_DIR, payload, getWorkspaceDir());
             return sendJson(res, 200, { ok: true, policy: next });
           }
+          if (req.method === "GET" && route === "/gemini/external-mcp") {
+            const pol = loadPolicy(PLUGIN_DIR, getWorkspaceDir());
+            const servers = discoverExternalMcpServers().map((s) => sanitizeServerInfo(s, pol.externalMcpAllowlist));
+            return sendJson(res, 200, { ok: true, allowlist: pol.externalMcpAllowlist, servers });
+          }
+          if (req.method === "POST" && route === "/gemini/external-mcp") {
+            const raw = await readBody(req, 32 * 1024);
+            const payload = raw ? JSON.parse(raw) : {};
+            const serverId = String(payload.server || payload.id || "").trim();
+            if (!serverId) return sendJson(res, 400, { ok: false, error: "Missing server id." });
+            const allowed = Boolean(payload.allowed);
+            const next = allowed
+              ? addExternalMcpToAllowlist(PLUGIN_DIR, serverId, getWorkspaceDir())
+              : removeExternalMcpFromAllowlist(PLUGIN_DIR, serverId, getWorkspaceDir());
+            const servers = discoverExternalMcpServers().map((s) => sanitizeServerInfo(s, next.externalMcpAllowlist));
+            return sendJson(res, 200, { ok: true, allowlist: next.externalMcpAllowlist, servers });
+          }
+          if (req.method === "GET" && route === "/gemini/aistudio/profiles") {
+            return sendJson(res, 200, {
+              ok: true,
+              profiles: listSanitizedAiStudioProfiles(PLUGIN_DIR),
+              defaultModels: DEFAULT_AISTUDIO_MODELS,
+              defaultBaseUrl: DEFAULT_AISTUDIO_BASE_URL,
+              iconPresets: VALID_ICON_PRESETS,
+            });
+          }
+          if (req.method === "POST" && route === "/gemini/aistudio/profiles") {
+            const raw = await readBody(req, 128 * 1024);
+            const payload = raw ? JSON.parse(raw) : {};
+            const saved = saveAiStudioProfile(PLUGIN_DIR, payload);
+            if (!saved.ok) return sendJson(res, 400, saved);
+            if (payload.select && saved.profile) {
+              state.geminiModel = `aistudio:${saved.profile.id}`;
+              state.geminiEffort = saved.profile.thinkingEffort || "medium";
+              saveState(state);
+            }
+            return sendJson(res, 200, {
+              ...saved,
+              geminiModel: state.geminiModel,
+              geminiEffort: state.geminiEffort,
+            });
+          }
+          if (req.method === "POST" && route === "/gemini/aistudio/profiles/delete") {
+            const raw = await readBody(req, 16 * 1024);
+            const payload = raw ? JSON.parse(raw) : {};
+            const del = deleteAiStudioProfile(PLUGIN_DIR, payload.id);
+            if (!del.ok) return sendJson(res, 404, del);
+            if (state.geminiModel === `aistudio:${del.deletedId}`) {
+              state.geminiModel = "helium";
+              state.geminiEffort = "medium";
+              saveState(state);
+            }
+            return sendJson(res, 200, {
+              ...del,
+              geminiModel: state.geminiModel,
+              geminiEffort: state.geminiEffort,
+            });
+          }
+          if (req.method === "POST" && route === "/gemini/aistudio/models") {
+            const raw = await readBody(req, 32 * 1024);
+            const payload = raw ? JSON.parse(raw) : {};
+            const modelsRes = await listAiStudioModels(PLUGIN_DIR, payload);
+            return sendJson(res, 200, modelsRes);
+          }
           if (req.method === "GET" && route === "/gemini/ide-context") {
-            return sendJson(res, 200, { ok: true, context: getLiveIdeContext() });
+            return sendJson(res, 200, { ok: true, context: getLiveIdeContext(), workspaceDir: getWorkspaceDir() });
           }
           if (req.method === "POST" && route === "/gemini/ide-context") {
             const raw = await readBody(req, 256 * 1024);
             const payload = raw ? JSON.parse(raw) : {};
             const updated = updateLiveIdeContext(payload);
-            return sendJson(res, 200, { ok: true, updatedAt: updated.updatedAt });
+            const syncedWs = syncWorkspaceFromContext(payload);
+            return sendJson(res, 200, { ok: true, updatedAt: updated.updatedAt, workspaceDir: syncedWs || getWorkspaceDir() });
+          }
+          if (req.method === "POST" && route === "/gemini/workspace") {
+            const raw = await readBody(req, 32 * 1024);
+            const payload = raw ? JSON.parse(raw) : {};
+            const target = String(payload.workspaceDir || payload.path || "").trim();
+            const next = setActiveWorkspaceDir(PLUGIN_DIR, target, { source: "ide" });
+            if (!next) return sendJson(res, 400, { ok: false, error: "Invalid or non-existent workspaceDir." });
+            logHttp("WORKSPACE", "manual-sync", 200, next);
+            return sendJson(res, 200, { ok: true, workspaceDir: next });
           }
           if (req.method === "GET" && route === "/gemini/media") {
             const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -1390,7 +1619,7 @@ function startBridgeServer() {
           if (req.method === "GET" && route === "/gemini/diff") {
             const u = new URL(req.url || "/", "http://127.0.0.1");
             const tid = u.searchParams.get("turnId") || "";
-            return sendJson(res, 200, getTurnDiff(PLUGIN_DIR, tid, WORKSPACE_DIR));
+            return sendJson(res, 200, getTurnDiff(PLUGIN_DIR, tid, getWorkspaceDir()));
           }
           if (req.method === "GET" && route === "/gemini/checkpoints") {
             return sendJson(res, 200, { ok: true, checkpoints: listCheckpoints(PLUGIN_DIR, 20) });
@@ -1423,12 +1652,54 @@ function startBridgeServer() {
             }
             if (payload.ideContext && typeof payload.ideContext === "object") {
               updateLiveIdeContext(payload.ideContext);
+              syncWorkspaceFromContext(payload.ideContext);
             }
             // Chỉ gắn ngữ cảnh khi người dùng chủ động @mention tệp/terminal/problems; rules & hướng dẫn MCP đã nằm gọn trong MCP initialize.instructions
             const mentionBlock = buildMentionContextBlock(message, payload.mentions, { convId, ideContext: payload.ideContext });
-            const preTurnHook = await runLifecycleHooks(PLUGIN_DIR, "pre_turn", { turnId, conversationId: convId, message: message.slice(0, 400) }, WORKSPACE_DIR).catch(() => ({ blocked: false }));
+            const preTurnHook = await runLifecycleHooks(PLUGIN_DIR, "pre_turn", { turnId, conversationId: convId, message: message.slice(0, 400) }, getWorkspaceDir()).catch(() => ({ blocked: false }));
             if (preTurnHook && preTurnHook.blocked) {
               return sendJson(res, 200, { ok: false, error: `Bị chặn bởi pre_turn hook: ${preTurnHook.reason}`, turnId });
+            }
+            const activeModelId = String(payload.model || state.geminiModel || "");
+            if (activeModelId.toLowerCase().startsWith("aistudio:")) {
+              const startSeqAs = busSeq;
+              currentActiveTurnId = String(turnId || "");
+              let asRes = null;
+              try {
+                asRes = await runAiStudioChatTurn({
+                  pluginDir: PLUGIN_DIR,
+                  profileId: activeModelId,
+                  convId,
+                  turnId: currentActiveTurnId,
+                  message,
+                  mentionBlock,
+                  savedAttachments,
+                  workspaceDir: getWorkspaceDir(),
+                  emitBus: (kind, data) => emitBusEvent(kind, { ...(data || {}), turnId: currentActiveTurnId }),
+                  toolCtx: {
+                    pluginDir: PLUGIN_DIR,
+                    state,
+                    saveState,
+                    getTailscaleInfo,
+                    emitBus: (kind, data) => emitBusEvent(kind, { ...(data || {}), turnId: currentActiveTurnId }),
+                  },
+                });
+              } finally {
+                if (currentActiveTurnId === String(turnId || "")) {
+                  currentActiveTurnId = "";
+                }
+              }
+              const mcpRepliesAs = busEvents.filter((e) => e.id > startSeqAs && e.turnId === String(turnId || "") && e.kind === "assistant").map((e) => e.text).filter(Boolean);
+              const mcpToolsAs = busEvents.filter((e) => e.id > startSeqAs && e.turnId === String(turnId || "") && e.kind === "tool").map((e) => e.tool);
+              runLifecycleHooks(PLUGIN_DIR, "post_turn", { turnId, conversationId: convId, toolsCount: mcpToolsAs.length, ok: Boolean(asRes?.ok) }, getWorkspaceDir()).catch(() => {});
+              return sendJson(res, 200, {
+                ...(asRes || { ok: false, error: "AI Studio không phản hồi." }),
+                via: "aistudio_api",
+                turnId,
+                reply: (asRes && asRes.reply) || mcpRepliesAs.join("\n\n"),
+                toolsUsed: mcpToolsAs,
+                attachmentsSent: savedAttachments.map((a) => ({ name: a.name, size: a.size, mimeType: a.mimeType })),
+              });
             }
             const alias = typeof payload.mcpAlias === "string" && payload.mcpAlias.trim()
               ? payload.mcpAlias.trim().replace(/^@+/, "")
@@ -1436,11 +1707,13 @@ function startBridgeServer() {
             const isTaskModel = String(state.geminiModel || "").endsWith("_task");
             const formatted = payload.raw ? message : formatMcpPrompt(message, alias, mentionBlock, { isTaskModel });
             const startSeq = busSeq;
-            const MAX_TASK_ROUNDS = isTaskModel ? 5 : 1;
+            const MAX_TASK_ROUNDS = isTaskModel ? 12 : 3;
             let result = null;
             let currentPrompt = formatted;
             let currentAtts = savedAttachments.map((a) => a.path);
             let roundsExecuted = 0;
+            let lastErrSig = "";
+            let sameErrStreak = 0;
 
             currentActiveTurnId = String(turnId || "");
             try {
@@ -1460,10 +1733,17 @@ function startBridgeServer() {
                         (e.kind === "tool" || e.kind === "tool_done" || e.kind === "plan") &&
                         Date.now() - (e.timestamp || 0) < 25000
                     ),
+                  hadToolActivityInTurn: () =>
+                    busEvents.some(
+                      (e) =>
+                        e.id > roundStartSeq &&
+                        e.turnId === currentActiveTurnId &&
+                        (e.kind === "tool" || e.kind === "tool_done" || e.kind === "plan")
+                    ),
                 });
                 currentAtts = [];
 
-                if (!isTaskModel || round >= MAX_TASK_ROUNDS) break;
+                if (round >= MAX_TASK_ROUNDS) break;
                 if (!result || result.stopped || result.needLogin || geminiBrowser._stopRequested) break;
                 if (!result.ok && !busEvents.some((e) => e.id > roundStartSeq && e.turnId === currentActiveTurnId && e.kind === "assistant")) break;
 
@@ -1481,25 +1761,39 @@ function startBridgeServer() {
                 if (!unfinishedSteps.length && !lastCheckFailed) break;
 
                 if (lastCheckFailed) {
+                  const rawErrOut = String(lastVerify.output || "");
+                  const safeErrTail = (state?.token ? rawErrOut.replaceAll(state.token, "<token>") : rawErrOut).slice(-1400).trim();
+                  const errSig = `${lastVerify.tool}:${safeErrTail.slice(-240)}`;
+                  if (errSig === lastErrSig) {
+                    sameErrStreak += 1;
+                    if (sameErrStreak >= 3) break; // Circuit breaker: tránh lặp vô hạn cùng 1 lỗi không tự sửa được
+                  } else {
+                    lastErrSig = errSig;
+                    sameErrStreak = 1;
+                  }
                   emitBusEvent("status", { text: `Auto-fix vòng ${round + 1}/${MAX_TASK_ROUNDS}...`, turnId: currentActiveTurnId });
-                  currentPrompt = `Kết nối tới @${alias} mcp: lệnh kiểm tra/build (${lastVerify.tool}) vừa báo lỗi. Hãy đọc lỗi, sửa file, chạy lại kiểm chứng đến khi PASS 100%, cập nhật update_plan sang done rồi gọi send_message.`;
+                  const errBlock = safeErrTail ? `\n\nLog lỗi gần nhất:\n\`\`\`\n${safeErrTail}\n\`\`\`` : "";
+                  currentPrompt = `Kết nối tới @${alias} mcp: lệnh kiểm tra/build (${lastVerify.tool}) vừa báo lỗi. Hãy sửa lỗi trực tiếp, chạy lại kiểm chứng đến khi PASS 100%, cập nhật update_plan sang done rồi gọi send_message.${errBlock}`;
                 } else {
+                  sameErrStreak = 0;
                   const pendingNames = unfinishedSteps.map((s) => s.title).slice(0, 3).join(", ");
                   emitBusEvent("status", { text: `Tiếp tục vòng ${round + 1}/${MAX_TASK_ROUNDS}...`, turnId: currentActiveTurnId });
                   currentPrompt = `Kết nối tới @${alias} mcp: còn ${unfinishedSteps.length} bước chưa xong trong Plan (${pendingNames}). Hãy tiếp tục thực hiện cho đến khi hoàn tất toàn bộ, chạy kiểm chứng PASS, đánh dấu update_plan sang done rồi gọi send_message.`;
                 }
-                await new Promise((r) => setTimeout(r, 1200));
+                await new Promise((r) => setTimeout(r, 300));
                 if (geminiBrowser._stopRequested) break;
               }
             } finally {
               if (currentActiveTurnId === String(turnId || "")) {
+                lastClosedTurnId = currentActiveTurnId;
+                lastClosedTurnAt = Date.now();
                 currentActiveTurnId = "";
               }
             }
 
             const mcpReplies = busEvents.filter((e) => e.id > startSeq && e.turnId === String(turnId || "") && e.kind === "assistant").map((e) => e.text).filter(Boolean);
             const mcpTools = busEvents.filter((e) => e.id > startSeq && e.turnId === String(turnId || "") && e.kind === "tool").map((e) => e.tool);
-            runLifecycleHooks(PLUGIN_DIR, "post_turn", { turnId, conversationId: convId, toolsCount: mcpTools.length, ok: Boolean(mcpReplies.length || result?.ok) }, WORKSPACE_DIR).catch(() => {});
+            runLifecycleHooks(PLUGIN_DIR, "post_turn", { turnId, conversationId: convId, toolsCount: mcpTools.length, ok: Boolean(mcpReplies.length || result?.ok) }, getWorkspaceDir()).catch(() => {});
             if (mcpReplies.length) {
               return sendJson(res, 200, {
                 ok: true,
@@ -1595,18 +1889,39 @@ function startBridgeServer() {
     srv.headersTimeout = 15_000;
     srv.keepAliveTimeout = 60_000;
 
-    srv.on("error", (err) => {
+    srv.on("error", async (err) => {
+      if (err && err.code === "EADDRINUSE" && (await probeBridgeListening())) {
+        bridgeError = null;
+        bridgeRunning = false;
+        bridgeServer = null;
+        resolve({ ok: true, running: true, shared: true, port: state.port });
+        return;
+      }
       bridgeError = err?.message || String(err);
       bridgeRunning = false;
       bridgeServer = null;
       resolve({ ok: false, running: false, error: bridgeError });
     });
 
-    srv.listen(state.port, "127.0.0.1", () => {
-      bridgeServer = srv;
-      bridgeRunning = true;
-      resolve({ ok: true, running: true, port: state.port });
-    });
+    probeBridgeListening()
+      .then((alreadyUp) => {
+        if (alreadyUp) {
+          resolve({ ok: true, running: true, shared: true, port: state.port });
+          return;
+        }
+        srv.listen(state.port, "127.0.0.1", () => {
+          bridgeServer = srv;
+          bridgeRunning = true;
+          resolve({ ok: true, running: true, port: state.port });
+        });
+      })
+      .catch(() => {
+        srv.listen(state.port, "127.0.0.1", () => {
+          bridgeServer = srv;
+          bridgeRunning = true;
+          resolve({ ok: true, running: true, port: state.port });
+        });
+      });
   });
 }
 
@@ -2948,6 +3263,14 @@ rl.on("line", async (line) => {
 const IS_DAEMON = process.argv.includes("--daemon");
 startBridgeServer()
   .then((res) => {
+    if (res && res.ok && res.shared) {
+      if (IS_DAEMON) {
+        logHttp("BRIDGE", "already-running", 200, `127.0.0.1:${state.port} pid=${process.pid} exiting duplicate daemon`);
+        process.exit(0);
+      }
+      logHttp("BRIDGE", "attached-shared", 200, `127.0.0.1:${state.port} pid=${process.pid}`);
+      return;
+    }
     if (res && res.ok) {
       logHttp("BRIDGE", "listen", 200, `127.0.0.1:${state.port} pid=${process.pid} epoch=${BUS_EPOCH} daemon=${IS_DAEMON}`);
       // Tự kiểm tra & giữ Tailscale Funnel (/agy + /.well-known -> 127.0.0.1:8788) luôn online 100%
@@ -3024,11 +3347,13 @@ if (!IS_DAEMON) {
 }
 
 process.on("SIGINT", async () => {
+  killAllExternalMcp();
   await geminiBrowser.close().catch(() => {});
   await stopBridgeServer();
   process.exit(0);
 });
 process.on("SIGTERM", async () => {
+  killAllExternalMcp();
   await geminiBrowser.close().catch(() => {});
   await stopBridgeServer();
   process.exit(0);

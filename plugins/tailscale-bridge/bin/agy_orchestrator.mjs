@@ -32,6 +32,7 @@ const DEFAULT_POLICY = {
   ],
   domainDenylist: [],
   domainAllowlist: [],
+  externalMcpAllowlist: [],
   approvalTimeoutSec: 90,
 };
 
@@ -62,6 +63,7 @@ export function loadPolicy(pluginDir, workspaceDir = "") {
     commandDenylist: mergeArr(DEFAULT_POLICY.commandDenylist, globalRaw.commandDenylist, projectRaw.commandDenylist),
     domainDenylist: mergeArr([], globalRaw.domainDenylist, projectRaw.domainDenylist),
     domainAllowlist: mergeArr([], globalRaw.domainAllowlist, projectRaw.domainAllowlist),
+    externalMcpAllowlist: mergeArr([], globalRaw.externalMcpAllowlist, projectRaw.externalMcpAllowlist),
     approvalTimeoutSec: Math.max(
       15,
       Math.min(300, Number(projectRaw.approvalTimeoutSec ?? globalRaw.approvalTimeoutSec) || DEFAULT_POLICY.approvalTimeoutSec)
@@ -77,6 +79,9 @@ export function savePolicy(pluginDir, partial, workspaceDir = "") {
     commandDenylist: Array.isArray(partial?.commandDenylist) ? partial.commandDenylist.map(String) : cur.commandDenylist,
     domainDenylist: Array.isArray(partial?.domainDenylist) ? partial.domainDenylist.map(String) : cur.domainDenylist,
     domainAllowlist: Array.isArray(partial?.domainAllowlist) ? partial.domainAllowlist.map(String) : cur.domainAllowlist,
+    externalMcpAllowlist: Array.isArray(partial?.externalMcpAllowlist)
+      ? Array.from(new Set(partial.externalMcpAllowlist.map((x) => String(x || "").trim()).filter(Boolean)))
+      : cur.externalMcpAllowlist,
     approvalTimeoutSec: partial?.approvalTimeoutSec != null
       ? Math.max(15, Math.min(300, Number(partial.approvalTimeoutSec) || 90))
       : cur.approvalTimeoutSec,
@@ -102,6 +107,24 @@ export function addCommandToAllowlist(pluginDir, commandOrPrefix, workspaceDir =
     return savePolicy(pluginDir, { commandAllowlist: [...cur.commandAllowlist, prefix] }, workspaceDir);
   }
   return cur;
+}
+
+export function addExternalMcpToAllowlist(pluginDir, serverId, workspaceDir = "") {
+  const clean = String(serverId || "").trim();
+  if (!clean) return null;
+  const cur = loadPolicy(pluginDir, workspaceDir);
+  if (!cur.externalMcpAllowlist.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+    return savePolicy(pluginDir, { externalMcpAllowlist: [...cur.externalMcpAllowlist, clean] }, workspaceDir);
+  }
+  return cur;
+}
+
+export function removeExternalMcpFromAllowlist(pluginDir, serverId, workspaceDir = "") {
+  const clean = String(serverId || "").trim().toLowerCase();
+  if (!clean) return null;
+  const cur = loadPolicy(pluginDir, workspaceDir);
+  const next = cur.externalMcpAllowlist.filter((x) => x.toLowerCase() !== clean);
+  return savePolicy(pluginDir, { externalMcpAllowlist: next }, workspaceDir);
 }
 
 function matchesAllowlist(cmd, allowlist) {

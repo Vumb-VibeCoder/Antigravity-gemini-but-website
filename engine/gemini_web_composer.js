@@ -12,6 +12,7 @@
     const FALLBACK_CANVAS_ID = "agy-gw-canvas";
     const MENU_ID = "agy-gw-ctx-menu";
     const MODEL_MENU_ID = "agy-gw-model-menu";
+    const AISTUDIO_MODAL_ID = "agy-gw-aistudio-modal";
     const STORAGE_KEY = "agy_gemini_web_mode_v1";
     const HISTORY_KEY = "agy_gemini_web_turns_by_conv_v2";
     const BRIDGE_BASE = "http://127.0.0.1:8788";
@@ -26,7 +27,7 @@
     if (typeof window.__AGY_GEMINI_WEB_COMPOSER_REMOVE__ === "function") {
         try { window.__AGY_GEMINI_WEB_COMPOSER_REMOVE__(); } catch (_) {}
     }
-    ["agy-gw-drawer", INLINE_THREAD_ID, FALLBACK_CANVAS_ID, MENU_ID, MODEL_MENU_ID, ATTACH_STRIP_ID, MENTION_POP_ID, FILE_INPUT_ID, STYLE_ID].forEach((id) => {
+    ["agy-gw-drawer", INLINE_THREAD_ID, FALLBACK_CANVAS_ID, MENU_ID, MODEL_MENU_ID, AISTUDIO_MODAL_ID, ATTACH_STRIP_ID, MENTION_POP_ID, FILE_INPUT_ID, STYLE_ID].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.remove();
     });
@@ -41,6 +42,16 @@
     let mcpAlias = "antigravity";
     let geminiModel = "helium";
     let geminiEffort = "medium";
+    let aiStudioProfiles = [];
+    let aiStudioDefaultModels = [
+        { id: "gemini-helium", displayName: "Gemini Helium" },
+        { id: "gemini-4-neon", displayName: "Gemini 4 Neon" },
+        { id: "gemini-4-carbon", displayName: "Gemini 4 Carbon" },
+        { id: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen" },
+        { id: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash" },
+        { id: "gemini-3.6-flash", displayName: "Gemini 3.6 Flash" },
+        { id: "gemini-3.5-flash-lite", displayName: "Gemini 3.5 Flash-Lite" },
+    ];
     let switchingModel = false;
     let modelSwitchSeq = 0;
     let busEpoch = "";
@@ -67,7 +78,14 @@
             for (const t of list) {
                 if (t && t.pending && t.id !== activeId) {
                     const started = Number(t.startedAt || t.id || now);
-                    if (graceMs > 0 && now - started < graceMs) {
+                    let lastAct = started;
+                    if (Array.isArray(t.tools) && t.tools.length) {
+                        for (const tk of t.tools) {
+                            const ts = Number((tk && (tk.finishedAt || tk.timestamp || tk.startedAt)) || 0);
+                            if (ts > lastAct) lastAct = ts;
+                        }
+                    }
+                    if (graceMs > 0 && now - lastAct < graceMs) {
                         continue;
                     }
                     t.pending = false;
@@ -113,8 +131,8 @@
             const parsed = JSON.parse(saved);
             if (parsed && typeof parsed === "object") {
                 turnsByConv = parsed;
-                // Cho phép lượt đang chạy trong vòng 5 phút gần nhất được kiểm tra lại với Bridge trước khi chốt stale
-                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 5 * 60 * 1000 });
+                // Giữ lại các lượt pending gần đây (tính theo hoạt động cuối, tối đa 60 phút) để pollOrphanPendingOnce hỏi Bridge trước khi chốt stale
+                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 60 * 60 * 1000 });
                 if (!fromLs || cleaned) localStorage.setItem(HISTORY_KEY, JSON.stringify(turnsByConv));
             }
         }
@@ -212,7 +230,7 @@
                 }
             }
             if (merged) {
-                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 5 * 60 * 1000 });
+                const cleaned = sanitizeStalePendingTurns(turnsByConv, { graceMs: 60 * 60 * 1000 });
                 writeHistoryLocal(turnsByConv);
                 if (cleaned) persistTurns(true);
                 renderTurns(false);
@@ -297,6 +315,8 @@
                 return changed;
             };
 
+            let orphanIdleChecks = 0;
+            let orphanFetchErrors = 0;
             const pollOrphanPendingOnce = async () => {
                 const orphans = findOrphanPendingTurns();
                 if (!orphans.length) {
@@ -309,6 +329,7 @@
                 try {
                     const evRes = await fetch(`${BRIDGE_BASE}/gemini/events?since=0`, { headers: bridgeHeaders() });
                     const evData = await evRes.json().catch(() => null);
+                    orphanFetchErrors = 0;
                     const evList = evData && Array.isArray(evData.events) ? evData.events : [];
                     const bridgeBusy = Boolean(evData && evData.busy);
                     let recovered = false;
@@ -316,7 +337,13 @@
                         if (applyRecoveredEvents(t, evList)) recovered = true;
                     }
                     if (!bridgeBusy) {
-                        if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) recovered = true;
+                        orphanIdleChecks += 1;
+                        // Chờ 3 nhịp (~2.1s) xác nhận Bridge thật sự rảnh (tránh cắt nhầm đúng lúc chuyển vòng Turbo 300ms)
+                        if (orphanIdleChecks >= 3) {
+                            if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) recovered = true;
+                        }
+                    } else {
+                        orphanIdleChecks = 0;
                     }
                     if (recovered) {
                         persistTurns(true);
@@ -327,13 +354,17 @@
                         recoveryPollTimer = null;
                     }
                 } catch (_) {
-                    if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) {
-                        persistTurns(true);
-                        renderTurns(false);
-                    }
-                    if (recoveryPollTimer) {
-                        clearInterval(recoveryPollTimer);
-                        recoveryPollTimer = null;
+                    orphanFetchErrors += 1;
+                    // Cho phép tối đa 6 nhịp lỗi mạng tạm thời (~4.2s) khi Bridge đang restart trước khi chốt stale
+                    if (orphanFetchErrors >= 6) {
+                        if (sanitizeStalePendingTurns(turnsByConv, { graceMs: 0 })) {
+                            persistTurns(true);
+                            renderTurns(false);
+                        }
+                        if (recoveryPollTimer) {
+                            clearInterval(recoveryPollTimer);
+                            recoveryPollTimer = null;
+                        }
                     }
                 }
             };
@@ -567,7 +598,7 @@
 #${MENTION_POP_ID} {
     position: fixed;
     z-index: 2147483270;
-    display: none;
+    display: flex;
     flex-direction: column;
     gap: 1px;
     width: 320px;
@@ -580,9 +611,19 @@
     box-shadow: 0 16px 40px rgba(0, 0, 0, 0.58);
     font: 400 12px/16px "Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
     color: rgb(210, 210, 214);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(6px) scale(0.985);
+    transform-origin: bottom left;
+    transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 170ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 170ms;
 }
 #${MENTION_POP_ID}.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 .gw-mp-head {
     padding: 2px 8px 4px;
@@ -663,7 +704,7 @@
 #${MODEL_MENU_ID}, .gw-effort-sub {
     position: fixed;
     z-index: 2147483250;
-    display: none;
+    display: flex;
     flex-direction: column;
     gap: 1px;
     padding: 6px;
@@ -676,7 +717,12 @@
     font-weight: 350;
     line-height: 16px;
     color: rgb(190, 190, 190);
-    animation: gwFadeIn 130ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(6px) scale(0.982);
+    transform-origin: bottom left;
+    transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 170ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 170ms;
 }
 #${MODEL_MENU_ID} {
     width: 312px;
@@ -686,9 +732,15 @@
     padding: 6px;
     border-radius: 12px;
     z-index: 2147483260;
+    transform: translateX(-5px) scale(0.985);
+    transform-origin: left center;
 }
 #${MODEL_MENU_ID}.open, .gw-effort-sub.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 #${MODEL_MENU_ID} .gw-mm-head,
 .gw-effort-sub .gw-eff-head {
@@ -844,10 +896,391 @@
     background: rgba(255, 255, 255, 0.075);
     color: rgb(255, 255, 255);
 }
+#${MODEL_MENU_ID} .gw-mm-sec {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 2px;
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: rgba(180, 182, 192, 0.62);
+}
+#${MODEL_MENU_ID} .gw-mm-edit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: rgba(190, 194, 204, 0.55);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 0;
+    opacity: 0;
+    transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+#${MODEL_MENU_ID} .gw-mm-item:hover .gw-mm-edit-btn,
+#${MODEL_MENU_ID} .gw-mm-item.is-current .gw-mm-edit-btn {
+    opacity: 1;
+}
+#${MODEL_MENU_ID} .gw-mm-edit-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+}
+.gw-as-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    font-size: 13px;
+    line-height: 1;
+}
+.gw-as-ico img {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    object-fit: cover;
+}
+#${AISTUDIO_MODAL_ID} {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483420;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(9, 9, 11, 0.56);
+    backdrop-filter: blur(8px);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 180ms cubic-bezier(0.16, 1, 0.3, 1), visibility 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    font-family: "Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+#${AISTUDIO_MODAL_ID}.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-card {
+    width: min(416px, calc(100vw - 24px));
+    max-height: min(610px, calc(100vh - 32px));
+    overflow-y: auto;
+    background: rgba(24, 24, 27, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    border-radius: 14px;
+    box-shadow: 0 22px 58px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.025) inset;
+    padding: 14px 16px;
+    color: rgb(228, 228, 231);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    transform: translateY(8px) scale(0.985);
+    transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+#${AISTUDIO_MODAL_ID}.open .gw-as-card {
+    transform: translateY(0) scale(1);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 500;
+    color: rgb(248, 248, 250);
+    letter-spacing: -0.01em;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-badge {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(138, 180, 248, 0.12);
+    color: #93bbfa;
+    border: 1px solid rgba(138, 180, 248, 0.22);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: rgb(148, 148, 158);
+    cursor: pointer;
+    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 110ms ease, color 110ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-close:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: rgb(161, 161, 170);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-link {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: #8ab4f8;
+    text-decoration: none;
+    opacity: 0.9;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-link:hover {
+    text-decoration: underline;
+    opacity: 1;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-hint {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: rgb(120, 120, 130);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-avatar-btn {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: rgba(255, 255, 255, 0.045);
+    color: #e4e4e7;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease, border-color 120ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-avatar-btn:hover,
+#${AISTUDIO_MODAL_ID} .gw-as-avatar-btn.open {
+    background: rgba(138, 180, 248, 0.14);
+    border-color: rgba(138, 180, 248, 0.45);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-icon-drawer {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.075);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-icon-drawer.open {
+    display: flex;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-chip {
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    color: rgb(186, 186, 194);
+    font-size: 11px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-chip:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-chip.active {
+    background: rgba(138, 180, 248, 0.15);
+    border-color: rgba(138, 180, 248, 0.5);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} input[type="text"],
+#${AISTUDIO_MODAL_ID} input[type="password"],
+#${AISTUDIO_MODAL_ID} input[type="number"],
+#${AISTUDIO_MODAL_ID} textarea,
+#${AISTUDIO_MODAL_ID} select {
+    width: 100%;
+    box-sizing: border-box;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
+    color: rgb(244, 244, 246);
+    padding: 6px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+#${AISTUDIO_MODAL_ID} input:focus,
+#${AISTUDIO_MODAL_ID} textarea:focus,
+#${AISTUDIO_MODAL_ID} select:focus {
+    border-color: rgba(138, 180, 248, 0.5);
+    background: rgba(255, 255, 255, 0.065);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-icons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-ico-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.025);
+    color: #d4d4d8;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-ico-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-ico-btn.active {
+    background: rgba(138, 180, 248, 0.16);
+    border-color: rgba(138, 180, 248, 0.5);
+    color: #8ab4f8;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-pills {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-pill {
+    padding: 5px 6px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: rgb(161, 161, 170);
+    font-size: 11.5px;
+    font-family: inherit;
+    cursor: pointer;
+    text-align: center;
+    transition: background 110ms ease, color 110ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-pill:hover {
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-pill.active {
+    background: rgba(255, 255, 255, 0.11);
+    color: #fff;
+    font-weight: 500;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.045);
+    color: rgb(228, 228, 231);
+    font-size: 11.5px;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #fff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn.primary {
+    background: rgb(244, 244, 246);
+    border-color: rgb(244, 244, 246);
+    color: rgb(17, 17, 20);
+    font-weight: 500;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn.primary:hover {
+    background: #ffffff;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn.danger {
+    color: #f87171;
+    border-color: rgba(248, 113, 113, 0.22);
+    background: rgba(248, 113, 113, 0.07);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-btn.danger:hover {
+    background: rgba(248, 113, 113, 0.15);
+}
+#${AISTUDIO_MODAL_ID} .gw-as-status {
+    font-size: 11px;
+    line-height: 15px;
+    min-height: 0;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-status.ok {
+    color: #4ade80;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-status.err {
+    color: #f87171;
+}
+#${AISTUDIO_MODAL_ID} .gw-as-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+}
+#${AISTUDIO_MODAL_ID} details {
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-radius: 9px;
+    padding: 7px 10px;
+    background: rgba(255, 255, 255, 0.02);
+}
+#${AISTUDIO_MODAL_ID} details summary {
+    cursor: pointer;
+    font-size: 11px;
+    color: rgb(161, 161, 170);
+    user-select: none;
+}
+#${AISTUDIO_MODAL_ID} details[open] summary {
+    margin-bottom: 9px;
+}
+#${MODEL_MENU_ID} .gw-mm-api-pill {
+    font-size: 9.5px;
+    font-weight: 500;
+    padding: 0 5px;
+    height: 15px;
+    line-height: 15px;
+    border-radius: 999px;
+    background: rgba(138, 180, 248, 0.12);
+    color: #93bbfa;
+    border: 1px solid rgba(138, 180, 248, 0.2);
+}
 .gw-usage-sub {
     position: fixed;
     z-index: 2147483265;
-    display: none;
+    display: flex;
     flex-direction: column;
     gap: 8px;
     width: 268px;
@@ -861,10 +1294,19 @@
     font-weight: 350;
     line-height: 16px;
     color: rgb(190, 190, 190);
-    animation: gwFadeIn 130ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateX(-5px) scale(0.985);
+    transform-origin: left center;
+    transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 170ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 170ms;
 }
 .gw-usage-sub.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 .gw-usage-head {
     display: flex;
@@ -946,6 +1388,7 @@
     display: none;
     overflow-y: auto;
     overscroll-behavior: contain;
+    overflow-anchor: none;
     font-family: inherit;
     font-size: 14px;
     font-weight: 350;
@@ -975,8 +1418,8 @@
 }
 
 @keyframes gwFadeIn {
-    from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; transform: translateY(5px) scale(0.992); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes gwShimmer {
     0% { background-position: 180% 0; }
@@ -1163,7 +1606,7 @@
     grid-template-rows: 0fr;
     opacity: 0;
     transform: translateY(3px);
-    transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: grid-template-rows 260ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .gw-step-reveal.shown {
     grid-template-rows: 1fr;
@@ -1172,6 +1615,7 @@
 }
 .gw-step-reveal > .gw-step-reveal-inner {
     overflow: hidden;
+    min-height: 0;
 }
 .gw-chev {
     display: inline-flex;
@@ -1180,7 +1624,7 @@
     width: 14px;
     height: 14px;
     color: inherit;
-    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .gw-meta.open .gw-chev,
 .gw-tool-row.open .gw-chev {
@@ -1193,7 +1637,7 @@
     grid-template-rows: 0fr;
     opacity: 0;
     margin-top: 0;
-    transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, margin-top 200ms ease;
+    transition: grid-template-rows 260ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), margin-top 260ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .gw-collapse.expanded {
     grid-template-rows: 1fr;
@@ -1206,6 +1650,12 @@
 .gw-collapse-inner {
     overflow: hidden;
     min-height: 0;
+    contain: layout style;
+    transform: translateY(-3px);
+    transition: transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.gw-collapse.expanded > .gw-collapse-inner {
+    transform: translateY(0);
 }
 
 .gw-tools {
@@ -1456,13 +1906,20 @@
     inset: 0;
     z-index: 2147483050;
     background: rgba(8, 8, 14, 0.78);
-    display: none;
+    display: flex;
     align-items: center;
     justify-content: center;
     padding: 28px;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 180ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 180ms;
 }
 .gw-diff-backdrop.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 .gw-diff-modal {
     width: min(1040px, 94vw);
@@ -1476,6 +1933,11 @@
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
     overflow: hidden;
     font-family: inherit;
+    transform: translateY(8px) scale(0.98);
+    transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.gw-diff-backdrop.open .gw-diff-modal {
+    transform: translateY(0) scale(1);
 }
 .gw-diff-header {
     display: flex;
@@ -1625,7 +2087,7 @@
     bottom: 92px;
     z-index: 2147483045;
     width: min(460px, 92vw);
-    display: none;
+    display: flex;
     flex-direction: column;
     gap: 10px;
     padding: 14px 16px;
@@ -1635,9 +2097,18 @@
     color: #f4f4f6;
     box-shadow: 0 20px 56px rgba(0, 0, 0, 0.65);
     font-family: inherit;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(10px) scale(0.98);
+    transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1), transform 190ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 190ms;
 }
 .gw-prompt-dock.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), transform 240ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 .gw-prompt-title {
     font-size: 13.5px;
@@ -1708,10 +2179,10 @@
     position: fixed;
     top: 84px;
     left: 50%;
-    transform: translateX(-50%);
+    transform: translateX(-50%) translateY(-8px) scale(0.985);
     z-index: 2147483048;
     width: min(580px, 92vw);
-    display: none;
+    display: flex;
     flex-direction: column;
     gap: 8px;
     padding: 12px 14px;
@@ -1721,9 +2192,17 @@
     color: #f4f4f6;
     box-shadow: 0 22px 58px rgba(0, 0, 0, 0.72);
     font-family: inherit;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 180ms;
 }
 .gw-inline-cmd.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateX(-50%) translateY(0) scale(1);
+    transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 .gw-inline-cmd-meta {
     display: flex;
@@ -2008,7 +2487,7 @@
 #${MENU_ID} {
     position: fixed;
     z-index: 2147483200;
-    display: none;
+    display: flex;
     flex-direction: column;
     min-width: 195px;
     padding: 4px;
@@ -2019,9 +2498,19 @@
     font-family: "Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
     font-size: 12.5px;
     color: #ececef;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(6px) scale(0.98);
+    transform-origin: bottom left;
+    transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 170ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 170ms;
 }
 #${MENU_ID}.open {
-    display: flex;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
 }
 #${MENU_ID} button {
     display: flex;
@@ -2048,6 +2537,151 @@
     height: 1px;
     background: rgba(255, 255, 255, 0.07);
     margin: 4px 6px;
+}
+/* Bulk Multi-Select Conversations Delete */
+.agy-bulk-toggle-btn {
+    color: var(--muted-foreground, color-mix(in srgb, #ffffff 51%, #101010));
+    transition: background-color 140ms ease, color 140ms ease;
+}
+.agy-bulk-toggle-btn:hover {
+    color: var(--foreground, #ffffff);
+    background: var(--secondary, rgb(255 255 255 / 0.075));
+}
+.agy-bulk-toggle-btn.is-active {
+    background: color-mix(in srgb, var(--primary, #ffc799) 15%, transparent);
+    color: var(--primary, #ffc799);
+}
+.agy-bulk-toggle-btn svg {
+    width: 15px;
+    height: 15px;
+    pointer-events: none;
+}
+.agy-bulk-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 2px 6px 6px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    background: var(--muted, rgb(255 255 255 / 0.042));
+    border: 1px solid var(--border, rgb(255 255 255 / 0.06));
+    font-family: "Google Sans Flex", "Google Sans", system-ui, -apple-system, sans-serif;
+    font-size: 12px;
+    color: var(--foreground, #ffffff);
+    user-select: none;
+    animation: agyBulkBarIn 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes agyBulkBarIn {
+    from { opacity: 0; transform: translateY(-3px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+.agy-bulk-bar-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+    border: none;
+    border-radius: 6px;
+    padding: 0 7px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    background: transparent;
+    color: var(--muted-foreground, rgba(255, 255, 255, 0.62));
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+    white-space: nowrap;
+}
+.agy-bulk-bar-btn:hover:not(:disabled) {
+    background: var(--secondary, rgb(255 255 255 / 0.075));
+    color: var(--foreground, #ffffff);
+}
+.agy-bulk-bar-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+.agy-bulk-bar-btn.is-icon {
+    width: 22px;
+    padding: 0;
+}
+.agy-bulk-bar-btn.is-danger {
+    background: rgba(248, 113, 113, 0.14);
+    color: #fca5a5;
+}
+.agy-bulk-bar-btn.is-danger:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.26);
+    color: #fee2e2;
+}
+.agy-bulk-bar-btn svg {
+    width: 13px;
+    height: 13px;
+    pointer-events: none;
+    flex-shrink: 0;
+}
+.agy-bulk-bar-count {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 3px;
+    color: var(--muted-foreground, rgba(255, 255, 255, 0.56));
+    font-size: 11.5px;
+    font-weight: 450;
+}
+.agy-bulk-bar-count.has-sel {
+    color: var(--foreground, #ffffff);
+}
+.agy-bulk-bar-count.is-error {
+    color: #fca5a5;
+}
+.agy-bulk-bar-count.is-ok {
+    color: var(--primary, #ffc799);
+}
+.agy-bulk-cb {
+    position: relative;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    margin-right: 7px;
+    border-radius: 4px;
+    border: 1.5px solid color-mix(in srgb, var(--foreground, #ffffff) 28%, transparent);
+    background: transparent;
+    flex-shrink: 0;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+    pointer-events: none;
+}
+.agy-bulk-cb svg {
+    width: 10px;
+    height: 10px;
+    opacity: 0;
+    transform: scale(0.7);
+    transition: opacity 110ms ease, transform 110ms ease;
+    color: #101010;
+}
+.agy-sidebar-row.agy-bulk-selectable {
+    cursor: pointer !important;
+}
+.agy-sidebar-row.agy-bulk-selectable:hover .agy-bulk-cb {
+    border-color: color-mix(in srgb, var(--foreground, #ffffff) 52%, transparent);
+}
+.agy-sidebar-row.agy-bulk-selected {
+    background: color-mix(in srgb, var(--primary, #ffc799) 11%, transparent) !important;
+}
+.agy-sidebar-row.agy-bulk-selected .agy-bulk-cb {
+    background: var(--primary, #ffc799);
+    border-color: var(--primary, #ffc799);
+}
+.agy-sidebar-row.agy-bulk-selected .agy-bulk-cb svg {
+    opacity: 1;
+    transform: scale(1);
+}
+.agy-sidebar-row[data-agy-bulk-deleted="1"] {
+    display: none !important;
 }
 `;
     document.head.appendChild(style);
@@ -2447,17 +3081,408 @@
         }
     };
 
+    const isAiStudioModel = (m) => String(m || "").toLowerCase().startsWith("aistudio:");
+    const findAiStudioProfile = (modelId) => {
+        const clean = String(modelId || "").replace(/^aistudio:/i, "").trim();
+        return aiStudioProfiles.find((p) => p.id === clean) || null;
+    };
+
+    const AI_STUDIO_ICON_SVGS = {
+        spark: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.6 6.4L21 11l-6.4 2.6L12 20l-2.6-6.4L3 11l6.4-2.6L12 2z"/></svg>',
+        key: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>',
+        bolt: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+        brain: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-2.04Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-2.04Z"/></svg>',
+        code: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+        rocket: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>',
+        terminal: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+        star: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>',
+        cpu: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>',
+        flame: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>',
+    };
+
+    const renderAiStudioIconHtml = (icon) => {
+        const s = String(icon || "spark").trim();
+        if (AI_STUDIO_ICON_SVGS[s]) {
+            return `<span class="gw-as-ico">${AI_STUDIO_ICON_SVGS[s]}</span>`;
+        }
+        if (/^(data:image\/|https:\/\/)/i.test(s)) {
+            return `<span class="gw-as-ico"><img src="${escapeHtml(s)}" alt=""/></span>`;
+        }
+        return `<span class="gw-as-ico">${escapeHtml(s.slice(0, 4))}</span>`;
+    };
+
+    const aiStudioModal = document.createElement("div");
+    aiStudioModal.id = AISTUDIO_MODAL_ID;
+    document.body.appendChild(aiStudioModal);
+
+    const closeAiStudioModal = () => {
+        aiStudioModal.classList.remove("open");
+    };
+
+    const openAiStudioModal = (editProfile = null) => {
+        closeModelMenu();
+        const isEdit = Boolean(editProfile && editProfile.id);
+        let selectedIcon = (editProfile && editProfile.icon) || "spark";
+        let selectedEffort = (editProfile && editProfile.thinkingEffort) || "medium";
+        let fetchedModels = aiStudioDefaultModels.slice();
+        let nameTouched = isEdit;
+
+        const quickPresets = [
+            { id: "gemini-helium", label: "Helium", name: "Gemini Helium" },
+            { id: "gemini-4-neon", label: "4 Neon", name: "Gemini 4 Neon" },
+            { id: "gemini-4-carbon", label: "4 Carbon", name: "Gemini 4 Carbon" },
+            { id: "gemini-3.8-flash", label: "3.8 Flash", name: "Gemini 3.8 Flash" },
+            { id: "gemini-3.5-flash-lite", label: "3.5 Lite", name: "Gemini 3.5 Flash-Lite" },
+        ];
+        const initialModel = (editProfile && editProfile.model) || "gemini-helium";
+        const initialName = (editProfile && editProfile.name) || "Gemini Helium";
+
+        const renderDatalist = (list) => {
+            const dl = aiStudioModal.querySelector("#gw-as-model-list");
+            if (!dl) return;
+            dl.innerHTML = (list || []).map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || m.id)}</option>`).join("");
+        };
+
+        aiStudioModal.innerHTML = `
+            <div class="gw-as-card" role="dialog" aria-modal="true">
+                <div class="gw-as-head">
+                    <div class="gw-as-title">
+                        <span>${isEdit ? "Edit AI Studio Model" : "Google AI Studio"}</span>
+                        <span class="gw-as-badge">API</span>
+                    </div>
+                    <button type="button" class="gw-as-close" data-as-close="1" title="Close">✕</button>
+                </div>
+
+                <div class="gw-as-field">
+                    <label class="gw-as-label"><span>Icon & Display Name</span><span class="gw-as-hint">Click icon to customize</span></label>
+                    <div class="gw-as-row">
+                        <button type="button" class="gw-as-avatar-btn" id="gw-as-avatar-btn" title="Choose icon / emoji / upload">${renderAiStudioIconHtml(selectedIcon)}</button>
+                        <input type="text" id="gw-as-name" placeholder="e.g. Gemini Helium" value="${escapeHtml(initialName)}" maxlength="60"/>
+                    </div>
+                    <div class="gw-as-icon-drawer" id="gw-as-icon-drawer">
+                        <div class="gw-as-icons">
+                            ${Object.keys(AI_STUDIO_ICON_SVGS).map((k) => `<button type="button" class="gw-as-ico-btn${selectedIcon === k ? " active" : ""}" data-as-icon="${k}" title="${k}">${AI_STUDIO_ICON_SVGS[k]}</button>`).join("")}
+                        </div>
+                        <div class="gw-as-row">
+                            <input type="text" id="gw-as-icon-custom" placeholder="Emoji (🚀) or https://... icon URL" value="${escapeHtml(AI_STUDIO_ICON_SVGS[selectedIcon] ? "" : selectedIcon)}"/>
+                            <button type="button" class="gw-as-btn" id="gw-as-icon-upload-btn" title="Upload PNG/SVG (<= 24 KB)">Upload</button>
+                            <input type="file" id="gw-as-icon-file" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif" style="display:none"/>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="gw-as-field">
+                    <label class="gw-as-label">
+                        <span>API Key</span>
+                        ${isEdit && editProfile.hasApiKey
+                            ? `<span class="gw-as-hint">Saved: ${escapeHtml(editProfile.apiKeyPreview || "••••")}</span>`
+                            : `<a class="gw-as-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Get free key ↗</a>`}
+                    </label>
+                    <div class="gw-as-row">
+                        <input type="password" id="gw-as-key" autocomplete="off" placeholder="${isEdit && editProfile.hasApiKey ? "Leave blank to keep saved key" : "Paste AIza... key here"}"/>
+                        <button type="button" class="gw-as-btn" id="gw-as-key-toggle">Show</button>
+                        <button type="button" class="gw-as-btn" id="gw-as-fetch-models" title="Verify key & load available models">Test Key</button>
+                    </div>
+                </div>
+
+                <div class="gw-as-field">
+                    <label class="gw-as-label"><span>Model</span><span class="gw-as-hint">Pick preset or type any ID</span></label>
+                    <div class="gw-as-presets">
+                        ${quickPresets.map((pr) => `<button type="button" class="gw-as-chip${initialModel === pr.id ? " active" : ""}" data-as-preset="${pr.id}" data-as-preset-name="${pr.name}">${pr.label}</button>`).join("")}
+                    </div>
+                    <input type="text" id="gw-as-model" list="gw-as-model-list" placeholder="gemini-helium" value="${escapeHtml(initialModel)}"/>
+                    <datalist id="gw-as-model-list"></datalist>
+                </div>
+
+                <div class="gw-as-field">
+                    <label class="gw-as-label"><span>Thinking Effort</span></label>
+                    <div class="gw-as-pills">
+                        ${["off", "low", "medium", "high"].map((e) => `<button type="button" class="gw-as-pill${selectedEffort === e ? " active" : ""}" data-as-eff="${e}">${cap(e)}</button>`).join("")}
+                    </div>
+                </div>
+
+                <details>
+                    <summary>Advanced · Proxy Base URL, Temperature, MCP Tools</summary>
+                    <div style="display:flex;flex-direction:column;gap:8px">
+                        <div class="gw-as-field">
+                            <label class="gw-as-label"><span>Base URL (Proxy / Custom Endpoint)</span></label>
+                            <input type="text" id="gw-as-baseurl" placeholder="https://generativelanguage.googleapis.com/v1beta" value="${escapeHtml(editProfile ? editProfile.baseUrl : "https://generativelanguage.googleapis.com/v1beta")}"/>
+                        </div>
+                        <div class="gw-as-row" style="gap:10px">
+                            <div class="gw-as-field" style="flex:1">
+                                <label class="gw-as-label"><span>Temperature (0–2)</span></label>
+                                <input type="number" id="gw-as-temp" min="0" max="2" step="0.1" value="${escapeHtml(editProfile && editProfile.temperature != null ? String(editProfile.temperature) : "0.7")}"/>
+                            </div>
+                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:#d4d4d8;margin-top:15px;cursor:pointer">
+                                <input type="checkbox" id="gw-as-tools" ${!editProfile || editProfile.enableTools !== false ? "checked" : ""}/>
+                                <span>Antigravity MCP Tools</span>
+                            </label>
+                        </div>
+                        <div class="gw-as-field">
+                            <label class="gw-as-label"><span>System Instruction</span></label>
+                            <textarea id="gw-as-sys" rows="2" placeholder="Optional custom instructions...">${escapeHtml(editProfile ? (editProfile.systemInstruction || "") : "")}</textarea>
+                        </div>
+                    </div>
+                </details>
+
+                <div class="gw-as-status" id="gw-as-status"></div>
+
+                <div class="gw-as-foot">
+                    <div>
+                        ${isEdit ? `<button type="button" class="gw-as-btn danger" id="gw-as-delete">Delete</button>` : ""}
+                    </div>
+                    <div class="gw-as-row">
+                        <button type="button" class="gw-as-btn" data-as-close="1">Cancel</button>
+                        <button type="button" class="gw-as-btn primary" id="gw-as-save">Save & Use</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        renderDatalist(fetchedModels);
+
+        const statusEl = aiStudioModal.querySelector("#gw-as-status");
+        const setStatus = (msg, kind = "") => {
+            if (!statusEl) return;
+            statusEl.textContent = msg || "";
+            statusEl.className = `gw-as-status${kind ? ` ${kind}` : ""}`;
+        };
+
+        const avatarBtn = aiStudioModal.querySelector("#gw-as-avatar-btn");
+        const iconDrawer = aiStudioModal.querySelector("#gw-as-icon-drawer");
+        const nameInput = aiStudioModal.querySelector("#gw-as-name");
+        const modelInput = aiStudioModal.querySelector("#gw-as-model");
+        const keyEl = aiStudioModal.querySelector("#gw-as-key");
+
+        const updatePreview = () => {
+            if (avatarBtn) avatarBtn.innerHTML = renderAiStudioIconHtml(selectedIcon);
+            aiStudioModal.querySelectorAll(".gw-as-ico-btn").forEach((b) => {
+                b.classList.toggle("active", b.getAttribute("data-as-icon") === selectedIcon);
+            });
+        };
+
+        if (avatarBtn && iconDrawer) {
+            avatarBtn.addEventListener("click", () => {
+                const open = iconDrawer.classList.toggle("open");
+                avatarBtn.classList.toggle("open", open);
+            });
+        }
+        if (nameInput) {
+            nameInput.addEventListener("input", () => { nameTouched = true; });
+        }
+
+        const syncPresetChips = (mid) => {
+            aiStudioModal.querySelectorAll(".gw-as-chip").forEach((c) => {
+                c.classList.toggle("active", c.getAttribute("data-as-preset") === mid);
+            });
+        };
+        aiStudioModal.querySelectorAll(".gw-as-chip").forEach((chip) => {
+            chip.addEventListener("click", () => {
+                const pid = chip.getAttribute("data-as-preset") || "";
+                const pname = chip.getAttribute("data-as-preset-name") || pid;
+                if (modelInput) modelInput.value = pid;
+                if (nameInput && !nameTouched) nameInput.value = pname;
+                syncPresetChips(pid);
+            });
+        });
+        if (modelInput) {
+            modelInput.addEventListener("input", () => syncPresetChips(modelInput.value.trim()));
+        }
+
+        aiStudioModal.querySelectorAll("[data-as-close]").forEach((b) => b.addEventListener("click", closeAiStudioModal));
+        aiStudioModal.querySelectorAll(".gw-as-ico-btn").forEach((b) => {
+            b.addEventListener("click", () => {
+                selectedIcon = b.getAttribute("data-as-icon") || "spark";
+                const ci = aiStudioModal.querySelector("#gw-as-icon-custom");
+                if (ci) ci.value = "";
+                updatePreview();
+            });
+        });
+        const customIconEl = aiStudioModal.querySelector("#gw-as-icon-custom");
+        if (customIconEl) {
+            customIconEl.addEventListener("input", () => {
+                const v = customIconEl.value.trim();
+                selectedIcon = v || "spark";
+                updatePreview();
+            });
+        }
+        const upBtn = aiStudioModal.querySelector("#gw-as-icon-upload-btn");
+        const upInput = aiStudioModal.querySelector("#gw-as-icon-file");
+        if (upBtn && upInput) {
+            upBtn.addEventListener("click", () => upInput.click());
+            upInput.addEventListener("change", () => {
+                const f = upInput.files && upInput.files[0];
+                if (!f) return;
+                if (f.size > 24 * 1024) {
+                    setStatus("Icon file must be <= 24 KB.", "err");
+                    return;
+                }
+                const rd = new FileReader();
+                rd.onload = () => {
+                    if (typeof rd.result === "string") {
+                        selectedIcon = rd.result;
+                        if (customIconEl) customIconEl.value = "(uploaded image)";
+                        updatePreview();
+                    }
+                };
+                rd.readAsDataURL(f);
+            });
+        }
+        const keyToggle = aiStudioModal.querySelector("#gw-as-key-toggle");
+        if (keyToggle && keyEl) {
+            keyToggle.addEventListener("click", () => {
+                const showing = keyEl.type === "text";
+                keyEl.type = showing ? "password" : "text";
+                keyToggle.textContent = showing ? "Show" : "Hide";
+            });
+        }
+        aiStudioModal.querySelectorAll(".gw-as-pill").forEach((p) => {
+            p.addEventListener("click", () => {
+                selectedEffort = p.getAttribute("data-as-eff") || "medium";
+                aiStudioModal.querySelectorAll(".gw-as-pill").forEach((x) => x.classList.toggle("active", x === p));
+            });
+        });
+
+        const friendlyBridgeErr = (e) => {
+            if (e && e.status === 404) {
+                return "Bridge daemon is still running an older build (404). Restart tailscale-bridge node process or run start-antigravity-mod.bat.";
+            }
+            return String((e && e.message) || e || "Request failed.");
+        };
+
+        const fetchBtn = aiStudioModal.querySelector("#gw-as-fetch-models");
+        if (fetchBtn) {
+            fetchBtn.addEventListener("click", async () => {
+                setStatus("Testing API key...", "");
+                fetchBtn.disabled = true;
+                fetchBtn.textContent = "Testing...";
+                try {
+                    const r = await callBridge("/gemini/aistudio/models", {
+                        apiKey: keyEl ? keyEl.value.trim() : "",
+                        profileId: isEdit ? editProfile.id : "",
+                        baseUrl: (aiStudioModal.querySelector("#gw-as-baseurl")?.value || "").trim(),
+                    });
+                    if (r && r.ok && Array.isArray(r.models) && r.models.length) {
+                        fetchedModels = r.models;
+                        renderDatalist(fetchedModels);
+                        setStatus(r.fallback ? (r.note || "Enter an API key to test live connection.") : `✓ Connected · ${fetchedModels.length} models available`, r.fallback ? "" : "ok");
+                    } else {
+                        setStatus((r && r.error) || "Invalid API key or connection failed.", "err");
+                    }
+                } catch (e) {
+                    setStatus(friendlyBridgeErr(e), "err");
+                } finally {
+                    fetchBtn.disabled = false;
+                    fetchBtn.textContent = "Test Key";
+                }
+            });
+        }
+        const delBtn = aiStudioModal.querySelector("#gw-as-delete");
+        if (delBtn && isEdit) {
+            delBtn.addEventListener("click", async () => {
+                delBtn.disabled = true;
+                try {
+                    const r = await callBridge("/gemini/aistudio/profiles/delete", { id: editProfile.id });
+                    if (r && r.ok) {
+                        aiStudioProfiles = Array.isArray(r.profiles) ? r.profiles : [];
+                        if (r.geminiModel) geminiModel = r.geminiModel;
+                        if (r.geminiEffort) geminiEffort = r.geminiEffort;
+                        syncButtons();
+                        closeAiStudioModal();
+                    }
+                } catch (e) {
+                    setStatus(friendlyBridgeErr(e), "err");
+                } finally {
+                    delBtn.disabled = false;
+                }
+            });
+        }
+        const saveBtn = aiStudioModal.querySelector("#gw-as-save");
+        if (saveBtn) {
+            saveBtn.addEventListener("click", async () => {
+                setStatus("", "");
+                const modelVal = (modelInput ? modelInput.value : "").trim();
+                const nameVal = (nameInput ? nameInput.value : "").trim() || modelVal || "AI Studio";
+                const apiKeyVal = keyEl ? keyEl.value.trim() : "";
+                const baseUrlVal = (aiStudioModal.querySelector("#gw-as-baseurl")?.value || "").trim();
+                const tempVal = Number(aiStudioModal.querySelector("#gw-as-temp")?.value);
+                const sysVal = aiStudioModal.querySelector("#gw-as-sys")?.value || "";
+                const toolsVal = Boolean(aiStudioModal.querySelector("#gw-as-tools")?.checked);
+                if (!modelVal) {
+                    setStatus("Please select or enter a Model ID.", "err");
+                    return;
+                }
+                if (!isEdit && !apiKeyVal) {
+                    setStatus("Please paste your Google AI Studio API Key.", "err");
+                    return;
+                }
+                saveBtn.disabled = true;
+                saveBtn.textContent = "Saving...";
+                try {
+                    const r = await callBridge("/gemini/aistudio/profiles", {
+                        ...(isEdit ? { id: editProfile.id } : {}),
+                        name: nameVal,
+                        icon: selectedIcon,
+                        model: modelVal,
+                        apiKey: apiKeyVal,
+                        baseUrl: baseUrlVal,
+                        thinkingEffort: selectedEffort,
+                        temperature: Number.isFinite(tempVal) ? tempVal : 0.7,
+                        systemInstruction: sysVal,
+                        enableTools: toolsVal,
+                        select: true,
+                    });
+                    if (!r || !r.ok) {
+                        setStatus((r && r.error) || "Failed to save AI Studio profile.", "err");
+                        return;
+                    }
+                    aiStudioProfiles = Array.isArray(r.profiles) ? r.profiles : aiStudioProfiles;
+                    if (r.geminiModel) geminiModel = r.geminiModel;
+                    if (r.geminiEffort) geminiEffort = r.geminiEffort;
+                    syncButtons();
+                    closeAiStudioModal();
+                } catch (e) {
+                    setStatus(friendlyBridgeErr(e), "err");
+                } finally {
+                    saveBtn.disabled = false;
+                    saveBtn.textContent = "Save & Use";
+                }
+            });
+        }
+
+        aiStudioModal.classList.add("open");
+        if (keyEl && !isEdit) setTimeout(() => keyEl.focus(), 40);
+        else if (nameInput) setTimeout(() => nameInput.focus(), 40);
+    };
+
+    aiStudioModal.addEventListener("click", (ev) => {
+        if (ev.target === aiStudioModal) closeAiStudioModal();
+    });
+    aiStudioModal.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+            ev.stopPropagation();
+            closeAiStudioModal();
+        }
+    });
+
     const openEffortSubFor = (modelId, rowEl) => {
         closeUsageSub();
         hoveredModelId = modelId;
         modelMenu.querySelectorAll(".gw-mm-item").forEach((el) => {
             el.classList.toggle("hovered", el.getAttribute("data-mm-row") === modelId);
         });
-        const efforts = [
-            { id: "low", label: "Low" },
-            { id: "medium", label: "Medium" },
-            { id: "high", label: "High" },
-        ];
+        const isAs = isAiStudioModel(modelId);
+        const efforts = isAs
+            ? [
+                { id: "off", label: "Off" },
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium" },
+                { id: "high", label: "High" },
+            ]
+            : [
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium" },
+                { id: "high", label: "High" },
+            ];
         effortSub.innerHTML = `
             <div class="gw-eff-head">
                 <span>Thinking effort</span>
@@ -2465,7 +3490,7 @@
             </div>
             ${efforts.map((e) => {
                 const sel = geminiModel === modelId && geminiEffort === e.id;
-                return `<button type="button" class="gw-eff-item${sel ? " is-selected" : ""}" data-mm-model="${modelId}" data-mm-effort="${e.id}"><span>${e.label}</span><span class="gw-eff-check">${sel ? ICON_TICK_SM : ""}</span></button>`;
+                return `<button type="button" class="gw-eff-item${sel ? " is-selected" : ""}" data-mm-model="${escapeHtml(modelId)}" data-mm-effort="${e.id}"><span>${e.label}</span><span class="gw-eff-check">${sel ? ICON_TICK_SM : ""}</span></button>`;
             }).join("")}
         `;
 
@@ -2488,6 +3513,28 @@
             { id: "neon_task", name: "Gemini Neon", sub: "Task", isNew: true, hasEffort: false },
             { id: "helium_task", name: "Gemini Helium", sub: "Task", isNew: true, hasEffort: false },
         ];
+        const asRowsHtml = aiStudioProfiles.length
+            ? aiStudioProfiles.map((p) => {
+                const mid = `aistudio:${p.id}`;
+                const isCur = geminiModel === mid;
+                const effText = cap(isCur ? geminiEffort : (p.thinkingEffort || "medium"));
+                return `
+                <button type="button" class="gw-mm-item${isCur ? " is-current" : ""}" data-mm-row="${escapeHtml(mid)}" data-mm-has-effort="1" data-as-id="${escapeHtml(p.id)}">
+                    <span class="gw-mm-left">
+                        ${renderAiStudioIconHtml(p.icon)}
+                        <span class="gw-mm-name">${escapeHtml(p.name)}</span>
+                        <span class="gw-mm-eff-lbl">${escapeHtml(effText)}</span>
+                        <span class="gw-mm-api-pill">API</span>
+                    </span>
+                    <span class="gw-mm-right">
+                        <span class="gw-mm-edit-btn" data-as-edit="${escapeHtml(p.id)}" title="Edit AI Studio config">✎</span>
+                        <span class="gw-mm-tick">${ICON_TICK_SM}</span>
+                        <span class="gw-mm-arrow">${ICON_RIGHT_SM}</span>
+                    </span>
+                </button>`;
+            }).join("")
+            : `<div style="padding:4px 8px 6px;font-size:11px;color:rgba(161,161,170,0.7)">No API key configured yet</div>`;
+
         modelMenu.innerHTML = `
             <div class="gw-mm-head">
                 <span>Model</span>
@@ -2508,11 +3555,25 @@
                 </button>`;
             }).join("")}
             <div class="gw-mm-sep"></div>
+            <div class="gw-mm-sec"><span>Google AI Studio (API)</span></div>
+            ${asRowsHtml}
+            <button type="button" class="gw-mm-usage-btn" data-mm="add-aistudio">
+                <span class="gw-mm-left"><span class="gw-as-ico">${AI_STUDIO_ICON_SVGS.key}</span><span>+ Add AI Studio Model</span></span>
+            </button>
+            <div class="gw-mm-sep"></div>
             <button type="button" class="gw-mm-usage-btn" data-mm="usage">
                 <span class="gw-mm-left">${ICON_USAGE_GAUGE}<span>View Usage</span></span>
                 <span class="gw-mm-arrow">${ICON_RIGHT_SM}</span>
             </button>
         `;
+        const addAsBtn = modelMenu.querySelector('[data-mm="add-aistudio"]');
+        if (addAsBtn) {
+            addAsBtn.addEventListener("mouseenter", () => { closeEffortSub(); closeUsageSub(); });
+            addAsBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                openAiStudioModal(null);
+            });
+        }
         const usageBtn = modelMenu.querySelector('[data-mm="usage"]');
         if (usageBtn) {
             usageBtn.addEventListener("mouseenter", () => openUsageSubFor(usageBtn));
@@ -2521,13 +3582,40 @@
                 openUsageSubFor(usageBtn);
             });
         }
+        modelMenu.querySelectorAll("[data-as-edit]").forEach((editBtn) => {
+            editBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                const pid = editBtn.getAttribute("data-as-edit");
+                const prof = aiStudioProfiles.find((p) => p.id === pid);
+                if (prof) openAiStudioModal(prof);
+            });
+        });
         modelMenu.querySelectorAll(".gw-mm-item").forEach((rowEl) => {
             const mid = rowEl.getAttribute("data-mm-row");
             const hasEffort = rowEl.getAttribute("data-mm-has-effort") === "1";
             if (hasEffort) {
                 rowEl.addEventListener("mouseenter", () => openEffortSubFor(mid, rowEl));
-                rowEl.addEventListener("click", (ev) => {
+                rowEl.addEventListener("click", async (ev) => {
                     ev.stopPropagation();
+                    if (isAiStudioModel(mid)) {
+                        const prof = findAiStudioProfile(mid);
+                        const eff = (prof && prof.thinkingEffort) || "medium";
+                        geminiModel = mid;
+                        geminiEffort = eff;
+                        const seq = ++modelSwitchSeq;
+                        switchingModel = true;
+                        syncButtons();
+                        closeModelMenu();
+                        try {
+                            await callBridge("/gemini/model", { model: mid, effort: eff });
+                        } catch {} finally {
+                            if (seq === modelSwitchSeq) {
+                                switchingModel = false;
+                                syncButtons();
+                            }
+                        }
+                        return;
+                    }
                     openEffortSubFor(mid, rowEl);
                 });
             } else {
@@ -3275,7 +4363,7 @@
             if (tab.startsWith("file__")) {
                 let f = tab.slice(6);
                 try { f = decodeURIComponent(f); } catch (_) {}
-                f = f.replace(/^file:\/\/\//i, "").replace(/^\/+/, "");
+                f = f.replace(/^file:\/\//i, "").replace(/^\/+([A-Za-z]:)/, "$1");
                 ctx.activeFile = f;
             }
             const tabNames = [];
@@ -3302,7 +4390,7 @@
                     if (wrapCls && !wrapCls.includes("bg-transparent")) {
                         let p = tabId.slice(6);
                         try { p = decodeURIComponent(p); } catch (_) {}
-                        ctx.activeFile = p.replace(/^file:\/\/\//i, "").replace(/^\/+/, "");
+                        ctx.activeFile = p.replace(/^file:\/\//i, "").replace(/^\/+([A-Za-z]:)/, "$1");
                     }
                 }
             }
@@ -4070,6 +5158,8 @@
                             return;
                         }
                         lastTick = now || performance.now();
+                        const sc = getActiveScrollHost();
+                        const wasPinned = sc ? isNearScrollBottom(sc, 320) : false;
                         const rem = full.length - cursor;
                         if (rem <= stepSize) {
                             g.streamRaf = 0;
@@ -4077,6 +5167,7 @@
                             withMutationGuard(() => {
                                 g.replyBody.innerHTML = renderMarkdown(full, fileMap) + stopSuffix;
                             });
+                            if (wasPinned && sc) followScrollToBottom(sc, { force: true });
                             return;
                         }
                         cursor = Math.min(full.length, cursor + stepSize);
@@ -4087,6 +5178,7 @@
                         withMutationGuard(() => {
                             g.replyBody.innerHTML = renderMarkdown(full.slice(0, cursor), fileMap);
                         });
+                        if (wasPinned && sc) sc.scrollTop = sc.scrollHeight;
                         g.streamRaf = requestAnimationFrame(stepStream);
                     };
                     g.streamRaf = requestAnimationFrame(stepStream);
@@ -4569,8 +5661,79 @@
         });
     };
 
+    let followRaf = 0;
+    let userScrolledUpAt = 0;
+    let lastFallbackScrollTop = 0;
+    let fallbackWasPinned = true;
+
+    const cancelFollowScroll = () => {
+        if (followRaf) {
+            cancelAnimationFrame(followRaf);
+            followRaf = 0;
+        }
+    };
+
+    const onUserWheelUp = (ev) => {
+        if (ev && ev.deltaY < -4) {
+            userScrolledUpAt = Date.now();
+            fallbackWasPinned = false;
+            cancelFollowScroll();
+        }
+    };
+    window.addEventListener("wheel", onUserWheelUp, { passive: true, capture: true });
+
+    fallbackCanvas.addEventListener("scroll", () => {
+        if (!fallbackCanvas.classList.contains("open")) return;
+        lastFallbackScrollTop = fallbackCanvas.scrollTop;
+        fallbackWasPinned = isNearScrollBottom(fallbackCanvas, 120);
+    }, { passive: true });
+
+    const getActiveScrollHost = () => {
+        const inlineTarget = findInlineContainer();
+        if (inlineTarget && inlineTarget.viewport) return inlineTarget.viewport;
+        if (fallbackCanvas && fallbackCanvas.classList.contains("open")) return fallbackCanvas;
+        return fallbackCanvas || null;
+    };
+
+    const isNearScrollBottom = (host, threshold = 260) => {
+        if (!host) return true;
+        const maxScroll = host.scrollHeight - host.clientHeight;
+        if (maxScroll <= 12) return true;
+        return (maxScroll - host.scrollTop) <= threshold;
+    };
+
+    const followScrollToBottom = (host, opts = {}) => {
+        if (!host) return;
+        const force = Boolean(opts.force);
+        const durationMs = Number(opts.durationMs || 320);
+        if (!force && (Date.now() - userScrolledUpAt) < 1200) return;
+        cancelFollowScroll();
+        const started = performance.now();
+        const tick = (now) => {
+            if (!host || !host.isConnected) {
+                followRaf = 0;
+                return;
+            }
+            if (!force && (Date.now() - userScrolledUpAt) < 1200) {
+                followRaf = 0;
+                return;
+            }
+            host.scrollTop = host.scrollHeight;
+            if (host === fallbackCanvas) {
+                lastFallbackScrollTop = host.scrollTop;
+                fallbackWasPinned = true;
+            }
+            if (now - started < durationMs) {
+                followRaf = requestAnimationFrame(tick);
+            } else {
+                followRaf = 0;
+            }
+        };
+        followRaf = requestAnimationFrame(tick);
+    };
+
     let lastFallbackGeom = "";
-    const syncPlacement = (scrollToBottom = false) => withMutationGuard(() => {
+    const syncPlacement = (scrollToBottom = false, preScrollPinned = null) => withMutationGuard(() => {
         const cid = getConvId();
         const list = getTurns(cid);
         const composer = findComposerBox();
@@ -4613,14 +5776,11 @@
                 restoreWelcomeNodes();
             }
             if (scrollToBottom) {
-                requestAnimationFrame(() => {
-                    const vp = inlineTarget.viewport;
-                    if (!vp) return;
-                    const distFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
-                    if (distFromBottom < 480) {
-                        vp.scrollTop = vp.scrollHeight;
-                    }
-                });
+                const vp = inlineTarget.viewport;
+                const shouldSnap = preScrollPinned !== null ? Boolean(preScrollPinned) : isNearScrollBottom(vp, 480);
+                if (vp && shouldSnap) {
+                    followScrollToBottom(vp, { force: true });
+                }
             }
             return;
         }
@@ -4663,11 +5823,23 @@
             fallbackCol.style.marginLeft = `${colML}px`;
             fallbackCol.style.width = `${colW}px`;
         }
-        if (!fallbackCanvas.classList.contains("open")) fallbackCanvas.classList.add("open");
+        const wasClosed = !fallbackCanvas.classList.contains("open");
+        if (wasClosed) fallbackCanvas.classList.add("open");
         hideWelcomeHeading(mainBody, composer);
         if (scrollToBottom) {
+            const shouldSnap = preScrollPinned !== null ? Boolean(preScrollPinned) : (fallbackWasPinned || isNearScrollBottom(fallbackCanvas, 480));
+            if (shouldSnap) {
+                followScrollToBottom(fallbackCanvas, { force: true, durationMs: 320 });
+            }
+        } else if (wasClosed) {
+            // Chống Chromium reset scrollTop=0 khi fallbackCanvas vừa mở lại sau 1 nhịp re-render của Antigravity
             requestAnimationFrame(() => {
-                fallbackCanvas.scrollTop = fallbackCanvas.scrollHeight;
+                if (!fallbackCanvas.classList.contains("open")) return;
+                if (fallbackWasPinned) {
+                    fallbackCanvas.scrollTop = fallbackCanvas.scrollHeight;
+                } else if (lastFallbackScrollTop > 0) {
+                    fallbackCanvas.scrollTop = lastFallbackScrollTop;
+                }
             });
         }
     });
@@ -4689,6 +5861,8 @@
         lastRenderedConvId = cid;
         const list = getTurns(cid);
         const inlineTarget = findInlineContainer();
+        const preHost = (inlineTarget && inlineTarget.viewport) || fallbackCanvas;
+        const prePinned = scrollToBottom ? isNearScrollBottom(preHost, 280) : false;
 
         if (inlineTarget) {
             clearFallbackTurns();
@@ -4703,7 +5877,7 @@
             clearInlineTurns();
             reconcileTurnsInto(fallbackCol, list, false);
         }
-        syncPlacement(scrollToBottom);
+        syncPlacement(scrollToBottom, prePinned);
     });
 
     const callBridge = async (path, body) => {
@@ -4796,11 +5970,23 @@
             if (res && res.gemini && typeof res.gemini.visible === "boolean") {
                 chromeVisible = res.gemini.visible;
             }
-        } catch (_) {
+            chromeDockBtn.title = "Show / Hide Gemini Web Chrome on the right dock (Alt+G)";
+        } catch (err) {
             chromeVisible = prevVisible;
+            const msg = (err && err.message) ? String(err.message) : "Failed to launch Chrome";
+            chromeDockBtn.title = `Chrome error: ${msg}`;
+            const lbl = chromeDockBtn.querySelector('[data-cd="lbl"]');
+            if (lbl) {
+                lbl.textContent = "Chrome failed";
+                setTimeout(() => { syncChromeDockBtn(); }, 3500);
+            }
+            console.warn("[GeminiWeb] Chrome launch/toggle failed:", msg);
         } finally {
             togglingChrome = false;
-            syncChromeDockBtn();
+            const lbl = chromeDockBtn.querySelector('[data-cd="lbl"]');
+            if (!lbl || lbl.textContent !== "Chrome failed") {
+                syncChromeDockBtn();
+            }
             if (cl) cl.textContent = chromeVisible ? "Hide Chrome" : "Show Chrome";
         }
     };
@@ -4818,6 +6004,7 @@
             if (data && data.geminiModel) geminiModel = data.geminiModel;
             else if (data && data.gemini && data.gemini.detectedModel) geminiModel = data.gemini.detectedModel;
             if (data && data.geminiEffort) geminiEffort = data.geminiEffort;
+            if (data && Array.isArray(data.aiStudioProfiles)) aiStudioProfiles = data.aiStudioProfiles;
             if (data && data.busEpoch) busEpoch = data.busEpoch;
             if (data && data.gemini) chromeVisible = Boolean(data.gemini.visible);
             const cl = menu.querySelector('[data-role="chrome-label"]');
@@ -4859,7 +6046,7 @@
         if (act === "chrome-vis") {
             toggleChromeDocked();
         } else if (act === "policy") {
-            const order = ["always-proceed", "request-review", "proceed-in-sandbox", "strict"];
+            const order = ["proceed-in-sandbox", "always-proceed", "request-review", "strict"];
             const nextMode = order[(order.indexOf(currentPolicyMode) + 1) % order.length];
             currentPolicyMode = nextMode;
             const pl = menu.querySelector('[data-role="policy-label"]');
@@ -4900,23 +6087,32 @@
     };
 
     const syncButtons = () => {
+        const asProf = isAiStudioModel(geminiModel) ? findAiStudioProfile(geminiModel) : null;
         document.querySelectorAll(`.${BTN_CLASS}`).forEach((btn) => {
             btn.classList.toggle("is-active", active);
             btn.setAttribute("aria-pressed", active ? "true" : "false");
             btn.title = active
-                ? `Chatting via Gemini Web (@${mcpAlias}) · Right-click to Show/Hide Chrome`
-                : "Enable to route chat through Gemini Web · Right-click for options";
+                ? (asProf
+                    ? `Chatting via Google AI Studio (${asProf.name} · ${asProf.model}) · Right-click for options`
+                    : `Chatting via Gemini Web (@${mcpAlias}) · Right-click to Show/Hide Chrome`)
+                : "Enable to route chat through Gemini Web / AI Studio · Right-click for options";
         });
         const isTask = String(geminiModel || "").endsWith("_task");
         const baseName = String(geminiModel || "helium").startsWith("neon") ? "Neon" : "Helium";
-        const effDisp = isTask ? "Task" : cap(["low", "medium", "high"].includes(geminiEffort) ? geminiEffort : "medium");
+        const effDisp = asProf
+            ? cap(["off", "low", "medium", "high"].includes(geminiEffort) ? geminiEffort : (asProf.thinkingEffort || "medium"))
+            : (isTask ? "Task" : cap(["low", "medium", "high"].includes(geminiEffort) ? geminiEffort : "medium"));
         document.querySelectorAll(`.${MODEL_BTN_CLASS}`).forEach((mb) => {
             mb.classList.toggle("is-disabled", !active);
             mb.classList.toggle("busy", switchingModel);
             mb.disabled = !active;
             mb.setAttribute("aria-disabled", active ? "false" : "true");
-            mb.innerHTML = `${ICON_GEMINI_SPARK}<span>Gemini ${baseName}</span><span class="gw-m-eff">${effDisp}</span>${ICON_DOWN_SM}`;
-            mb.title = active ? "Select Model & Effort / Task on Gemini Web" : "Enable Gemini Web to choose a model";
+            mb.innerHTML = asProf
+                ? `${renderAiStudioIconHtml(asProf.icon)}<span>${escapeHtml(asProf.name)}</span><span class="gw-m-eff">${escapeHtml(effDisp)}</span>${ICON_DOWN_SM}`
+                : `${ICON_GEMINI_SPARK}<span>Gemini ${baseName}</span><span class="gw-m-eff">${effDisp}</span>${ICON_DOWN_SM}`;
+            mb.title = active
+                ? (asProf ? `Google AI Studio · ${asProf.model}` : "Select Model & Effort / Task on Gemini Web or AI Studio")
+                : "Enable Gemini Web / AI Studio to choose a model";
         });
         document.querySelectorAll(`.${ATTACH_BTN_CLASS}`).forEach((ab) => {
             ab.classList.toggle("is-hidden", !active);
@@ -4928,7 +6124,7 @@
     };
 
     const scheduleDraftMirror = (inputEl) => {
-        if (!active || busy) return;
+        if (!active || busy || isAiStudioModel(geminiModel)) return;
         clearTimeout(draftTimer);
         draftTimer = setTimeout(() => {
             if (!active || busy) return;
@@ -4954,6 +6150,7 @@
         }
         if (active) {
             syncBridgeMeta().then(() => {
+                if (isAiStudioModel(geminiModel)) return;
                 callBridge("/gemini/launch", {
                     visible: false,
                     applyModel: true,
@@ -5102,6 +6299,14 @@
                 const created = await callBridge("/gemini/create-conv", { title: titleHint, projectId });
                 if (created && created.ok && created.conversationId) {
                     cid = created.conversationId;
+                    if (Array.isArray(turnsByConv["new"]) && turnsByConv["new"].length) {
+                        const migrated = turnsByConv["new"].map((t) => ({ ...t, afterHostIndex: -1, afterHostText: "" }));
+                        const existing = Array.isArray(turnsByConv[cid]) ? turnsByConv[cid] : [];
+                        const seen = new Set(existing.map((x) => x && x.id));
+                        turnsByConv[cid] = [...existing, ...migrated.filter((x) => x && !seen.has(x.id))];
+                        turnsByConv["new"] = [];
+                        persistTurns(true);
+                    }
                     prevConvId = cid;
                     urlObj.pathname = `/c/${cid}`;
                     window.history.pushState(window.history.state, "", urlObj.toString());
@@ -5155,6 +6360,67 @@
         let turnEventCursor = 0;
         let gotBusReply = false;
         const seenEventIds = new Set();
+        const applyBusEvent = (ev) => {
+            if (!ev || typeof ev !== "object") return false;
+            if (ev.id && seenEventIds.has(ev.id)) return false;
+            if (ev.id) seenEventIds.add(ev.id);
+            if (ev.id > turnEventCursor) turnEventCursor = ev.id;
+            if (ev.kind === "status" && ev.text) {
+                turn.status = ev.text;
+                return true;
+            } else if (ev.kind === "plan" && Array.isArray(ev.steps)) {
+                turn.plan = ev.steps;
+                if (ev.focus) turn.status = ev.focus;
+                return true;
+            } else if (ev.kind === "tool" && ev.tool) {
+                if (ev.callId && turn.tools.some((x) => x.callId === ev.callId)) return false;
+                turn.tools.push({
+                    callId: ev.callId || "",
+                    tool: ev.tool,
+                    args: ev.args || {},
+                    resolvedPath: ev.resolvedPath || "",
+                    output: "",
+                    added: 0,
+                    removed: 0,
+                });
+                const fmt = formatToolStep(ev.tool, ev.args || {});
+                if (ev.tool !== "antigravity_status" && ev.tool !== "agy_read_current_chat" && ev.tool !== "agy_list_conversations") {
+                    turn.status = `${fmt.verb} ${fmt.arg}`.trim();
+                }
+                return true;
+            } else if (ev.kind === "tool_done") {
+                const match = (ev.callId && turn.tools.find((x) => x.callId === ev.callId)) || turn.tools[turn.tools.length - 1];
+                if (match) {
+                    if (ev.resolvedPath) match.resolvedPath = ev.resolvedPath;
+                    if (ev.output) match.output = ev.output;
+                    if (ev.added) match.added = ev.added;
+                    if (ev.removed) match.removed = ev.removed;
+                    return true;
+                }
+            } else if (ev.kind === "interactive_prompt" && ev.promptId) {
+                showInteractivePrompt(ev);
+                turn.status = ev.title || "Waiting for your confirmation...";
+                return true;
+            } else if (ev.kind === "image" && ev.path) {
+                if (!Array.isArray(turn.images)) turn.images = [];
+                if (!turn.images.some((im) => im.path === ev.path)) {
+                    turn.images.push({ path: ev.path, name: ev.name || "image.png", caption: ev.caption || "" });
+                    return true;
+                }
+            } else if (ev.kind === "assistant" && ev.text) {
+                const nextTxt = String(ev.text).trim();
+                const curTxt = String(turn.reply || "").trim();
+                gotBusReply = true;
+                if (nextTxt && curTxt !== nextTxt && !curTxt.endsWith(nextTxt)) {
+                    turn.reply = curTxt ? `${curTxt}\n\n${nextTxt}` : nextTxt;
+                    turn.status = "Finishing...";
+                    persistTurns();
+                    return true;
+                }
+            }
+            return false;
+        };
+
         let drainPromise = null;
         const drainEvents = () => {
             if (drainPromise) return drainPromise;
@@ -5170,62 +6436,7 @@
                     }
                     let dirty = false;
                     for (const ev of evRes.events) {
-                        if (ev.id && seenEventIds.has(ev.id)) continue;
-                        if (ev.id) seenEventIds.add(ev.id);
-                        if (ev.id > turnEventCursor) turnEventCursor = ev.id;
-                        if (ev.kind === "status" && ev.text) {
-                            turn.status = ev.text;
-                            dirty = true;
-                        } else if (ev.kind === "plan" && Array.isArray(ev.steps)) {
-                            turn.plan = ev.steps;
-                            if (ev.focus) turn.status = ev.focus;
-                            dirty = true;
-                        } else if (ev.kind === "tool" && ev.tool) {
-                            if (ev.callId && turn.tools.some((x) => x.callId === ev.callId)) continue;
-                            turn.tools.push({
-                                callId: ev.callId || "",
-                                tool: ev.tool,
-                                args: ev.args || {},
-                                resolvedPath: ev.resolvedPath || "",
-                                output: "",
-                                added: 0,
-                                removed: 0,
-                            });
-                            const fmt = formatToolStep(ev.tool, ev.args || {});
-                            if (ev.tool !== "antigravity_status" && ev.tool !== "agy_read_current_chat" && ev.tool !== "agy_list_conversations") {
-                                turn.status = `${fmt.verb} ${fmt.arg}`.trim();
-                            }
-                            dirty = true;
-                        } else if (ev.kind === "tool_done") {
-                            const match = (ev.callId && turn.tools.find((x) => x.callId === ev.callId)) || turn.tools[turn.tools.length - 1];
-                            if (match) {
-                                if (ev.resolvedPath) match.resolvedPath = ev.resolvedPath;
-                                if (ev.output) match.output = ev.output;
-                                if (ev.added) match.added = ev.added;
-                                if (ev.removed) match.removed = ev.removed;
-                                dirty = true;
-                            }
-                        } else if (ev.kind === "interactive_prompt" && ev.promptId) {
-                            showInteractivePrompt(ev);
-                            turn.status = ev.title || "Waiting for your confirmation...";
-                            dirty = true;
-                        } else if (ev.kind === "image" && ev.path) {
-                            if (!Array.isArray(turn.images)) turn.images = [];
-                            if (!turn.images.some((im) => im.path === ev.path)) {
-                                turn.images.push({ path: ev.path, name: ev.name || "image.png", caption: ev.caption || "" });
-                                dirty = true;
-                            }
-                        } else if (ev.kind === "assistant" && ev.text) {
-                            const nextTxt = String(ev.text).trim();
-                            const curTxt = String(turn.reply || "").trim();
-                            gotBusReply = true;
-                            if (nextTxt && curTxt !== nextTxt && !curTxt.endsWith(nextTxt)) {
-                                turn.reply = curTxt ? `${curTxt}\n\n${nextTxt}` : nextTxt;
-                                turn.status = "Finishing...";
-                                persistTurns();
-                                dirty = true;
-                            }
-                        }
+                        if (applyBusEvent(ev)) dirty = true;
                     }
                     if (dirty) renderTurns(true);
                 } catch (_) {}
@@ -5235,13 +6446,70 @@
             return drainPromise;
         };
 
-        const pollTimer = setInterval(drainEvents, 420);
+        // SSE fetch-stream tức thì (gửi X-Agy-Token qua header, không lộ token trong URL) + dự phòng polling nhẹ
+        const sseAbort = new AbortController();
+        let sseConnected = false;
+        (async () => {
+            try {
+                const streamUrl = `${BRIDGE_BASE}/gemini/events/stream?since=${turnEventCursor}&turnId=${encodeURIComponent(turnIdStr)}&epoch=${encodeURIComponent(busEpoch)}`;
+                const res = await fetch(streamUrl, {
+                    method: "GET",
+                    headers: bridgeHeaders({ Accept: "text/event-stream" }),
+                    signal: sseAbort.signal,
+                });
+                if (!res.ok || !res.body) return;
+                sseConnected = true;
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buf = "";
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buf += decoder.decode(value, { stream: true });
+                    let sepIdx;
+                    while ((sepIdx = buf.indexOf("\n\n")) >= 0) {
+                        const frame = buf.slice(0, sepIdx);
+                        buf = buf.slice(sepIdx + 2);
+                        const lines = frame.split(/\r?\n/);
+                        let isMeta = false;
+                        for (const ln of lines) {
+                            if (ln.startsWith("event:")) {
+                                isMeta = ln.slice(6).trim() === "meta";
+                            } else if (ln.startsWith("data:")) {
+                                const rawJson = ln.slice(5).trim();
+                                if (!rawJson) continue;
+                                try {
+                                    const parsed = JSON.parse(rawJson);
+                                    if (isMeta) {
+                                        if (parsed && parsed.epoch && parsed.epoch !== busEpoch) {
+                                            busEpoch = parsed.epoch;
+                                            turnEventCursor = 0;
+                                        }
+                                    } else if (applyBusEvent(parsed)) {
+                                        renderTurns(true);
+                                    }
+                                } catch (_) {}
+                            }
+                        }
+                    }
+                }
+            } catch (_) {
+                // fallback pollTimer đã xử lý nếu SSE ngắt
+            } finally {
+                sseConnected = false;
+            }
+        })();
+
+        const pollTimer = setInterval(() => {
+            if (!sseConnected) drainEvents();
+        }, 700);
         activePollTimer = pollTimer;
 
         try {
             const payload = {
                 message: text,
                 mcpAlias,
+                model: geminiModel,
                 turnId: String(turn.id || ""),
                 conversationId: cid === "new" ? "" : cid,
                 ideContext: collectIdeContext({ includeTerminal: true }),
@@ -5309,6 +6577,7 @@
                 }
             }
         } finally {
+            try { sseAbort.abort(); } catch (_) {}
             clearInterval(pollTimer);
             if (activePollTimer === pollTimer) activePollTimer = null;
             if (activeTurn === turn) {
@@ -5381,7 +6650,409 @@
         return false;
     };
 
+    // ===== Bulk Multi-Select Conversations Delete =====
+    const BULK_BTN_CLASS = "agy-bulk-toggle-btn";
+    const BULK_BAR_CLASS = "agy-bulk-bar";
+    const BULK_CB_CLASS = "agy-bulk-cb";
+    // Material Symbols Rounded: delete_sweep (matches Antigravity's native sidebar icon style)
+    const ICON_BULK_SELECT = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M15.75 18c-.213 0-.391-.072-.535-.216A.728.728 0 0 1 15 17.25c0-.213.072-.391.215-.535a.728.728 0 0 1 .535-.215h2.5c.213 0 .391.072.535.215.143.144.215.322.215.535s-.072.391-.215.534a.728.728 0 0 1-.535.216h-2.5Zm0-4a.728.728 0 0 1-.535-.216A.728.728 0 0 1 15 13.25c0-.213.072-.391.215-.535a.728.728 0 0 1 .535-.215h4.5c.213 0 .391.072.535.215.143.144.215.322.215.535s-.072.391-.215.534a.728.728 0 0 1-.535.216h-4.5Zm0-4a.728.728 0 0 1-.535-.216A.728.728 0 0 1 15 9.25c0-.213.072-.391.215-.535a.728.728 0 0 1 .535-.215h5.5c.213 0 .391.072.535.215.143.144.215.322.215.535s-.072.391-.215.534a.728.728 0 0 1-.535.216h-5.5ZM4.808 19c-.497 0-.92-.175-1.268-.525A1.73 1.73 0 0 1 3 17.192V8h-.25a.728.728 0 0 1-.535-.215A.728.728 0 0 1 2 7.25c0-.213.072-.391.215-.535a.728.728 0 0 1 .535-.215H6v-.23c0-.353.124-.653.372-.9A1.23 1.23 0 0 1 7.27 5h1.96c.353 0 .653.124.9.37.247.247.37.547.37.9v.23h3.25c.213 0 .391.072.535.215.143.144.215.322.215.535s-.072.391-.215.535a.728.728 0 0 1-.535.215h-.25v9.192c0 .506-.175.933-.525 1.283-.35.35-.777.525-1.283.525H4.808ZM12 8H4.5v9.192c0 .09.03.164.087.221a.298.298 0 0 0 .22.087h6.885a.3.3 0 0 0 .221-.087.298.298 0 0 0 .087-.22V8Z"/></svg>`;
+    const ICON_BULK_TRASH = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M7.308 20.5c-.506 0-.933-.175-1.283-.525a1.75 1.75 0 0 1-.525-1.283V6.5h-.25a.728.728 0 0 1-.535-.215.728.728 0 0 1-.215-.535c0-.213.072-.391.215-.535A.728.728 0 0 1 5.25 5h3.5v-.23c0-.353.124-.653.371-.9.247-.246.547-.37.9-.37h3.958c.353 0 .653.124.9.37.247.247.371.547.371.9V5h3.5c.213 0 .391.072.535.215.143.144.215.322.215.535s-.072.391-.215.535a.728.728 0 0 1-.535.215h-.25v12.192c0 .506-.175.933-.525 1.283-.35.35-.777.525-1.283.525H7.308ZM17 6.5H7v12.192c0 .09.029.164.087.221a.298.298 0 0 0 .22.087h9.385a.3.3 0 0 0 .221-.087.298.298 0 0 0 .087-.22V6.5ZM9.75 16.5c.213 0 .391-.072.535-.215a.728.728 0 0 0 .215-.535v-6.5a.728.728 0 0 0-.215-.535.728.728 0 0 0-.535-.215.728.728 0 0 0-.535.215.728.728 0 0 0-.215.535v6.5c0 .213.072.391.215.535a.728.728 0 0 0 .535.215Zm4.5 0c.213 0 .391-.072.535-.215a.728.728 0 0 0 .215-.535v-6.5a.728.728 0 0 0-.215-.535.728.728 0 0 0-.535-.215.728.728 0 0 0-.535.215.728.728 0 0 0-.215.535v6.5c0 .213.072.391.215.535a.728.728 0 0 0 .535.215Z"/></svg>`;
+    const ICON_BULK_CLOSE = `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
+    const ICON_BULK_CHECK = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 6.2l2.4 2.4 5.2-5.2"/></svg>`;
+
+    const getAgyCsrfToken = () => {
+        try {
+            const ls = localStorage.getItem("agy_session_csrf_token");
+            if (ls && ls.trim()) return ls.trim();
+        } catch (_) {}
+        try {
+            const cfg = window.__APP_CONFIG__;
+            if (cfg && typeof cfg.csrfToken === "string" && cfg.csrfToken.trim()) return cfg.csrfToken.trim();
+        } catch (_) {}
+        return "";
+    };
+
+    const deleteConvNativeSameOrigin = async (cid, csrf) => {
+        const res = await fetch("/product.v1.ConversationService/DeleteConversation", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                ...(csrf ? { "x-antigravity-csrf-token": csrf } : {}),
+            },
+            body: JSON.stringify({ conversationId: cid }),
+        });
+        const text = await res.text().catch(() => "");
+        if (res.ok) return { ok: true };
+        if (res.status === 404 || /not_found|not found/i.test(text)) {
+            return { ok: true, alreadyGone: true };
+        }
+        return { ok: false, error: `HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""}` };
+    };
+
+    let bulkSelectMode = false;
+    let bulkDeleting = false;
+    let bulkLastClickedId = "";
+    let bulkStatusMsg = "";
+    let bulkStatusKind = "";
+    let bulkStatusTimer = 0;
+    const bulkSelectedIds = new Set();
+    const bulkDeletedIds = new Set();
+
+    const extractConvIdFromRow = (row) => {
+        if (!row) return "";
+        const link = row.querySelector('a[href*="/c/"]');
+        if (!link) return "";
+        const href = link.getAttribute("href") || "";
+        const m = href.match(/\/c\/([a-zA-Z0-9-]{8,})/);
+        return m ? m[1] : "";
+    };
+
+    const findConversationsHeader = () => {
+        const headers = Array.from(document.querySelectorAll('[class*="group/section-header"]'));
+        for (const h of headers) {
+            const label = h.querySelector("span.truncate, h2");
+            if (label && /^\s*Conversations\s*$/i.test((label.textContent || "").trim())) {
+                return h;
+            }
+        }
+        return null;
+    };
+
+    const getVisibleConvRows = () => {
+        const rows = Array.from(document.querySelectorAll(".agy-sidebar-row"));
+        const out = [];
+        for (const row of rows) {
+            const cid = extractConvIdFromRow(row);
+            if (!cid) continue;
+            if (bulkDeletedIds.has(cid)) {
+                row.setAttribute("data-agy-bulk-deleted", "1");
+                continue;
+            }
+            out.push({ row, cid });
+        }
+        return out;
+    };
+
+    const setBulkStatus = (msg, kind = "", autoClearMs = 0) => {
+        clearTimeout(bulkStatusTimer);
+        bulkStatusMsg = msg;
+        bulkStatusKind = kind;
+        updateBulkBarState();
+        if (autoClearMs > 0) {
+            bulkStatusTimer = setTimeout(() => {
+                bulkStatusMsg = "";
+                bulkStatusKind = "";
+                updateBulkBarState();
+            }, autoClearMs);
+        }
+    };
+
+    const updateBulkBarState = () => {
+        const bar = document.querySelector(`.${BULK_BAR_CLASS}`);
+        const toggleBtn = document.querySelector(`.${BULK_BTN_CLASS}`);
+        if (toggleBtn) {
+            toggleBtn.classList.toggle("is-active", bulkSelectMode);
+            toggleBtn.title = bulkSelectMode ? "Exit multi-select (Esc)" : "Select multiple conversations to delete";
+            toggleBtn.setAttribute("aria-pressed", bulkSelectMode ? "true" : "false");
+        }
+        if (!bar) return;
+        const visible = getVisibleConvRows();
+        const visibleIds = visible.map((v) => v.cid);
+        const selectedVisibleCount = visibleIds.filter((id) => bulkSelectedIds.has(id)).length;
+        const allSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+        const totalSelected = bulkSelectedIds.size;
+
+        const allBtn = bar.querySelector('[data-bulk-action="all"]');
+        const countEl = bar.querySelector(".agy-bulk-bar-count");
+        const delBtn = bar.querySelector('[data-bulk-action="delete"]');
+        const cancelBtn = bar.querySelector('[data-bulk-action="cancel"]');
+
+        if (allBtn) {
+            allBtn.textContent = allSelected ? "None" : "All";
+            allBtn.disabled = bulkDeleting || visibleIds.length === 0;
+        }
+        if (countEl) {
+            const cls = ["agy-bulk-bar-count"];
+            if (bulkStatusKind) cls.push(`is-${bulkStatusKind}`);
+            else if (totalSelected > 0) cls.push("has-sel");
+            countEl.className = cls.join(" ");
+            countEl.textContent = bulkStatusMsg || (totalSelected > 0 ? `${totalSelected} selected` : "Select chats");
+        }
+        if (delBtn) {
+            delBtn.innerHTML = bulkDeleting
+                ? `<span>Deleting...</span>`
+                : `${ICON_BULK_TRASH}${totalSelected > 0 ? `<span>${totalSelected}</span>` : ""}`;
+            delBtn.title = totalSelected > 0 ? `Delete ${totalSelected} conversation(s)` : "Select conversations to delete";
+            delBtn.disabled = bulkDeleting || totalSelected === 0;
+        }
+        if (cancelBtn) {
+            cancelBtn.disabled = bulkDeleting;
+        }
+    };
+
+    const decorateBulkRows = () => {
+        const rows = Array.from(document.querySelectorAll(".agy-sidebar-row"));
+        for (const row of rows) {
+            const cid = extractConvIdFromRow(row);
+            if (!cid) continue;
+            if (bulkDeletedIds.has(cid)) {
+                row.setAttribute("data-agy-bulk-deleted", "1");
+                continue;
+            }
+            if (bulkSelectMode) {
+                row.classList.add("agy-bulk-selectable");
+                row.setAttribute("data-agy-bulk-cid", cid);
+                row.classList.toggle("agy-bulk-selected", bulkSelectedIds.has(cid));
+                if (!row.querySelector(`.${BULK_CB_CLASS}`)) {
+                    const cb = document.createElement("span");
+                    cb.className = BULK_CB_CLASS;
+                    cb.setAttribute("aria-hidden", "true");
+                    cb.innerHTML = ICON_BULK_CHECK;
+                    row.insertBefore(cb, row.firstChild);
+                }
+            } else {
+                row.classList.remove("agy-bulk-selectable", "agy-bulk-selected");
+                row.removeAttribute("data-agy-bulk-cid");
+                const cb = row.querySelector(`.${BULK_CB_CLASS}`);
+                if (cb) cb.remove();
+            }
+        }
+    };
+
+    const exitBulkSelectMode = () => {
+        bulkSelectMode = false;
+        bulkDeleting = false;
+        bulkLastClickedId = "";
+        bulkStatusMsg = "";
+        bulkStatusKind = "";
+        clearTimeout(bulkStatusTimer);
+        bulkSelectedIds.clear();
+        withMutationGuard(() => {
+            document.querySelectorAll(`.${BULK_BAR_CLASS}`).forEach((el) => el.remove());
+            decorateBulkRows();
+            updateBulkBarState();
+        });
+    };
+
+    const runBulkDelete = async () => {
+        const ids = Array.from(bulkSelectedIds);
+        if (!ids.length || bulkDeleting) return;
+        bulkDeleting = true;
+        setBulkStatus(`Deleting 0/${ids.length}...`, "");
+        try {
+            const deletedList = [];
+            const failedList = [];
+            const csrf = getAgyCsrfToken();
+
+            // 1. Delete directly via Antigravity's native same-origin RPC (zero Bridge/CORS dependency)
+            if (csrf) {
+                const concurrency = 5;
+                let doneCount = 0;
+                for (let i = 0; i < ids.length; i += concurrency) {
+                    const batch = ids.slice(i, i + concurrency);
+                    const results = await Promise.all(
+                        batch.map(async (cid) => {
+                            try {
+                                const r = await deleteConvNativeSameOrigin(cid, csrf);
+                                return { cid, ...r };
+                            } catch (e) {
+                                return { cid, ok: false, error: (e && e.message) || "network error" };
+                            }
+                        })
+                    );
+                    for (const r of results) {
+                        doneCount += 1;
+                        if (r.ok) deletedList.push(r.cid);
+                        else failedList.push({ id: r.cid, error: r.error });
+                    }
+                    setBulkStatus(`Deleting ${doneCount}/${ids.length}...`, "");
+                }
+            } else {
+                // Fallback to Bridge endpoint if CSRF token isn't present in localStorage
+                const res = await callBridge("/gemini/delete-convs", { conversationIds: ids });
+                if (Array.isArray(res && res.deleted)) deletedList.push(...res.deleted);
+                if (Array.isArray(res && res.failed)) failedList.push(...res.failed);
+            }
+
+            let historyChanged = false;
+            const curCid = getConvId();
+            let activeDeleted = false;
+
+            for (const cid of deletedList) {
+                bulkDeletedIds.add(cid);
+                bulkSelectedIds.delete(cid);
+                if (turnsByConv[cid]) {
+                    delete turnsByConv[cid];
+                    historyChanged = true;
+                }
+                if (cid === curCid) activeDeleted = true;
+            }
+            if (historyChanged) {
+                persistTurns(true);
+            }
+            if (activeDeleted) {
+                renderTurns(false);
+            }
+
+            withMutationGuard(() => {
+                decorateBulkRows();
+            });
+
+            bulkDeleting = false;
+            if (failedList.length === 0) {
+                setBulkStatus(`Deleted ${deletedList.length}`, "ok");
+                setTimeout(() => {
+                    if (!bulkDeleting) exitBulkSelectMode();
+                }, 850);
+            } else {
+                setBulkStatus(`Deleted ${deletedList.length}, failed ${failedList.length}`, "error", 4000);
+            }
+        } catch (err) {
+            bulkDeleting = false;
+            setBulkStatus((err && err.message) || "Delete failed", "error", 5000);
+        }
+    };
+
+    const ensureBulkBar = (header) => {
+        if (!bulkSelectMode) {
+            document.querySelectorAll(`.${BULK_BAR_CLASS}`).forEach((el) => el.remove());
+            return;
+        }
+        let bar = document.querySelector(`.${BULK_BAR_CLASS}`);
+        if (!bar) {
+            bar = document.createElement("div");
+            bar.className = BULK_BAR_CLASS;
+            bar.innerHTML = `
+                <button type="button" class="agy-bulk-bar-btn" data-bulk-action="all">All</button>
+                <span class="agy-bulk-bar-count">Select chats</span>
+                <button type="button" class="agy-bulk-bar-btn is-danger" data-bulk-action="delete" disabled>${ICON_BULK_TRASH}</button>
+                <button type="button" class="agy-bulk-bar-btn is-icon" data-bulk-action="cancel" title="Cancel (Esc)">${ICON_BULK_CLOSE}</button>
+            `;
+            bar.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const btn = ev.target && ev.target.closest ? ev.target.closest("[data-bulk-action]") : null;
+                if (!btn || bulkDeleting) return;
+                const action = btn.getAttribute("data-bulk-action");
+                if (action === "cancel") {
+                    exitBulkSelectMode();
+                } else if (action === "all") {
+                    const visible = getVisibleConvRows();
+                    const allSelected = visible.length > 0 && visible.every((v) => bulkSelectedIds.has(v.cid));
+                    if (allSelected) {
+                        visible.forEach((v) => bulkSelectedIds.delete(v.cid));
+                    } else {
+                        visible.forEach((v) => bulkSelectedIds.add(v.cid));
+                    }
+                    withMutationGuard(() => {
+                        decorateBulkRows();
+                        updateBulkBarState();
+                    });
+                } else if (action === "delete") {
+                    runBulkDelete();
+                }
+            });
+        }
+        if (header && header.nextElementSibling !== bar) {
+            header.insertAdjacentElement("afterend", bar);
+        }
+    };
+
+    const syncBulkSidebarUI = () => {
+        const header = findConversationsHeader();
+        if (!header) return;
+        let toggleBtn = header.querySelector(`.${BULK_BTN_CLASS}`);
+        if (!toggleBtn) {
+            toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = `agy-button agy-button-icon-sm inline-flex items-center justify-center h-5 w-5 shrink-0 rounded-md cursor-pointer select-none outline-none bg-transparent ${BULK_BTN_CLASS}`;
+            toggleBtn.title = "Select multiple conversations to delete";
+            toggleBtn.setAttribute("aria-label", "Select multiple conversations to delete");
+            toggleBtn.setAttribute("aria-pressed", "false");
+            toggleBtn.innerHTML = ICON_BULK_SELECT;
+            toggleBtn.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (bulkDeleting) return;
+                if (bulkSelectMode) {
+                    exitBulkSelectMode();
+                } else {
+                    bulkSelectMode = true;
+                    bulkLastClickedId = "";
+                    bulkStatusMsg = "";
+                    bulkStatusKind = "";
+                    withMutationGuard(() => {
+                        ensureBulkBar(header);
+                        decorateBulkRows();
+                        updateBulkBarState();
+                    });
+                }
+            });
+            const createProjBtn = header.querySelector('button[aria-label="Create New Project"], button[aria-label="Customize Sidebar"]');
+            if (createProjBtn && createProjBtn.parentElement) {
+                createProjBtn.parentElement.insertBefore(toggleBtn, createProjBtn);
+            } else {
+                header.appendChild(toggleBtn);
+            }
+        }
+        ensureBulkBar(header);
+        decorateBulkRows();
+        updateBulkBarState();
+    };
+
+    const onBulkRowClick = (ev) => {
+        if (!bulkSelectMode) return;
+        const target = ev.target;
+        if (!target || !target.closest) return;
+        if (target.closest(`.${BULK_BAR_CLASS}`) || target.closest(`.${BULK_BTN_CLASS}`)) return;
+        const row = target.closest(".agy-sidebar-row");
+        if (!row) return;
+        const cid = extractConvIdFromRow(row);
+        if (!cid) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+        if (bulkDeleting) return;
+
+        const visible = getVisibleConvRows();
+        const ids = visible.map((v) => v.cid);
+        if (ev.shiftKey && bulkLastClickedId && ids.includes(bulkLastClickedId)) {
+            const fromIdx = ids.indexOf(bulkLastClickedId);
+            const toIdx = ids.indexOf(cid);
+            if (fromIdx >= 0 && toIdx >= 0) {
+                const start = Math.min(fromIdx, toIdx);
+                const end = Math.max(fromIdx, toIdx);
+                const shouldSelect = !bulkSelectedIds.has(cid);
+                for (let i = start; i <= end; i += 1) {
+                    if (shouldSelect) bulkSelectedIds.add(ids[i]);
+                    else bulkSelectedIds.delete(ids[i]);
+                }
+            }
+        } else {
+            if (bulkSelectedIds.has(cid)) bulkSelectedIds.delete(cid);
+            else bulkSelectedIds.add(cid);
+        }
+        bulkLastClickedId = cid;
+        withMutationGuard(() => {
+            decorateBulkRows();
+            updateBulkBarState();
+        });
+    };
+
+    const onBulkKeyDown = (ev) => {
+        if (bulkSelectMode && !bulkDeleting && ev.key === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            exitBulkSelectMode();
+        }
+    };
+
+    window.addEventListener("click", onBulkRowClick, true);
+    window.addEventListener("keydown", onBulkKeyDown, true);
+
     const mountToggle = () => withMutationGuard(() => {
+        syncBulkSidebarUI();
         const curCid = getConvId();
         if (!prevConvId) {
             prevConvId = curCid;
@@ -5745,12 +7416,12 @@
         const el = node;
         if (
             el === inlineThread || el === fallbackCanvas || el === attachStrip || el === chromeDockBtn ||
-            el === menu || el === modelMenu || el === effortSub || el === usageSub ||
+            el === menu || el === modelMenu || el === aiStudioModal || el === effortSub || el === usageSub ||
             el === diffBackdrop || el === promptDock || el === inlineCmdBar || el === mentionPop
         ) return true;
         return Boolean(
             el.closest && el.closest(
-                `#${INLINE_THREAD_ID}, #${FALLBACK_CANVAS_ID}, .gw-turn, #${ATTACH_STRIP_ID}, #${MENU_ID}, #${MODEL_MENU_ID}, #${MENTION_POP_ID}, .gw-effort-sub, .gw-usage-sub, .gw-diff-backdrop, .gw-prompt-dock, .gw-inline-cmd`
+                `#${INLINE_THREAD_ID}, #${FALLBACK_CANVAS_ID}, .gw-turn, #${ATTACH_STRIP_ID}, #${MENU_ID}, #${MODEL_MENU_ID}, #${AISTUDIO_MODAL_ID}, #${MENTION_POP_ID}, .gw-effort-sub, .gw-usage-sub, .gw-diff-backdrop, .gw-prompt-dock, .gw-inline-cmd, .${BULK_BAR_CLASS}, .${BULK_BTN_CLASS}, .${BULK_CB_CLASS}`
             )
         );
     };
@@ -5806,9 +7477,20 @@
             el.removeAttribute("aria-disabled");
         });
         window.removeEventListener("resize", onResize);
+        window.removeEventListener("wheel", onUserWheelUp, true);
+        cancelFollowScroll();
         document.removeEventListener("selectionchange", onSelectionChange);
         window.removeEventListener("keydown", onKeyDown, true);
         window.removeEventListener("click", onClick, true);
+        window.removeEventListener("click", onBulkRowClick, true);
+        window.removeEventListener("keydown", onBulkKeyDown, true);
+        clearTimeout(bulkStatusTimer);
+        document.querySelectorAll(`.${BULK_BTN_CLASS}, .${BULK_BAR_CLASS}, .${BULK_CB_CLASS}`).forEach((el) => el.remove());
+        document.querySelectorAll(".agy-sidebar-row").forEach((row) => {
+            row.classList.remove("agy-bulk-selectable", "agy-bulk-selected");
+            row.removeAttribute("data-agy-bulk-cid");
+            row.removeAttribute("data-agy-bulk-deleted");
+        });
         window.removeEventListener("paste", onPaste, true);
         window.removeEventListener("dragover", onDragOver, true);
         window.removeEventListener("dragleave", onDragLeave, true);
@@ -5822,6 +7504,7 @@
         fallbackCanvas.remove();
         menu.remove();
         modelMenu.remove();
+        aiStudioModal.remove();
         effortSub.remove();
         usageSub.remove();
         diffBackdrop.remove();

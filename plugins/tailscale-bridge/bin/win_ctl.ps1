@@ -54,7 +54,7 @@ function Hwnd([string]$text) { return [IntPtr][int64]$text }
 function Find-ChromeWindow([string]$profile) {
   $norm = $profile.Replace("/", "\").TrimEnd("\").ToLowerInvariant()
   for ($i = 0; $i -lt 120; $i++) {
-    $procs = Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'" -ErrorAction SilentlyContinue |
+    $procs = Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe' OR Name='chromium.exe' OR Name='vivaldi.exe' OR Name='opera.exe' OR Name='arc.exe'" -ErrorAction SilentlyContinue |
       Where-Object {
         $_.CommandLine -and
         $_.CommandLine.Replace("/", "\").ToLowerInvariant().Contains($norm) -and

@@ -23,6 +23,8 @@ import {
   loadPolicy,
   savePolicy,
   addCommandToAllowlist,
+  addExternalMcpToAllowlist,
+  removeExternalMcpFromAllowlist,
   checkCommandPolicy,
   checkWritePathPolicy,
   buildExecutionEnv,
@@ -45,6 +47,15 @@ import {
   recordDiagnosticsCache,
   getDiagnosticsCache,
 } from "./agy_orchestrator.mjs";
+import {
+  discoverExternalMcpServers,
+  sanitizeServerInfo,
+  findExternalServer,
+  fetchExternalServerTools,
+  invokeExternalServerTool,
+  killAllExternalMcp,
+  redactSecrets,
+} from "./external_mcp.mjs";
 
 export {
   beginTurnCheckpoint,
@@ -58,6 +69,11 @@ export {
   loadPolicy,
   savePolicy,
   addCommandToAllowlist,
+  addExternalMcpToAllowlist,
+  removeExternalMcpFromAllowlist,
+  discoverExternalMcpServers,
+  sanitizeServerInfo,
+  killAllExternalMcp,
   resolveInteractivePrompt,
   cancelAllInteractivePrompts,
   listPendingPrompts,
@@ -78,7 +94,86 @@ const IGNORE_DIRS = new Set([
   "dist", ".next", ".backups", "chrome-profile"
 ]);
 
-const DEFAULT_WORKSPACE = process.env.AGY_WORKSPACE_DIR || "D:\\antigravity-custom-theme-mod";
+function resolveDefaultWorkspace() {
+  const envWs = String(process.env.AGY_WORKSPACE_DIR || "").trim();
+  if (envWs) return path.resolve(envWs);
+  try {
+    const cwd = process.cwd();
+    const isRoot = cwd === path.parse(cwd).root;
+    const isPluginBin = /[\\/]tailscale-bridge(?:[\\/]bin)?$/i.test(cwd);
+    if (cwd && !isRoot && !isPluginBin && fs.existsSync(cwd)) return cwd;
+  } catch {
+    // ignore
+  }
+  return os.homedir();
+}
+
+const DEFAULT_WORKSPACE = resolveDefaultWorkspace();
+const PROJECT_ROOT_MARKERS = [
+  ".git", "package.json", "Cargo.toml", "pyproject.toml", "go.mod",
+  "AGENTS.md", "GEMINI.md", "Makefile", "CMakeLists.txt", ".hg",
+];
+
+export function findProjectRootFromFile(filePath) {
+  const raw = String(filePath || "").trim();
+  if (!raw || !path.isAbsolute(raw)) return "";
+  try {
+    let dir = raw;
+    if (fs.existsSync(dir)) {
+      const st = fs.statSync(dir);
+      if (st.isFile()) dir = path.dirname(dir);
+    } else {
+      dir = path.dirname(dir);
+    }
+    if (!dir || !fs.existsSync(dir)) return "";
+    let cur = path.resolve(dir);
+    const home = path.resolve(os.homedir());
+    for (let i = 0; i < 10; i += 1) {
+      if (cur === home) break;
+      for (const marker of PROJECT_ROOT_MARKERS) {
+        if (fs.existsSync(path.join(cur, marker))) return cur;
+      }
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+    return path.resolve(dir);
+  } catch {
+    return "";
+  }
+}
+
+export function setActiveWorkspaceDir(pluginDir, newDir, { source = "ide" } = {}) {
+  const raw = String(newDir || "").trim();
+  if (!raw) return null;
+  const resolved = path.resolve(raw);
+  try {
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const envFile = path.join(pluginDir, "runtime_env.json");
+  let cur = {};
+  try { cur = JSON.parse(fs.readFileSync(envFile, "utf8")); } catch {}
+  if (cur.AGY_WORKSPACE_DIR === resolved && cur.workspaceSyncedByIde === (source === "ide")) {
+    return resolved;
+  }
+  const next = {
+    ...cur,
+    AGY_WORKSPACE_DIR: resolved,
+    workspaceSyncedByIde: source === "ide",
+    workspaceUpdatedAt: new Date().toISOString(),
+  };
+  try {
+    const tmp = `${envFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs.renameSync(tmp, envFile);
+  } catch {
+    // ignore
+  }
+  _skillsCache = { ts: 0, workspaceDir: "", items: [] };
+  return resolved;
+}
 const BRAIN_ROOT = path.join(os.homedir(), ".gemini", "antigravity", "brain");
 const GEMINI_HOME = path.join(os.homedir(), ".gemini");
 
@@ -330,7 +425,74 @@ export function readAntigravityTranscript(conversationId, opts = {}) {
   return { ok: true, conversationId: cid, maxStep, turns: turns.slice(-lastN) };
 }
 
-export function readRuntimeEnv(pluginDir) {
+let liveDaemonCache = { checkedAt: 0, info: null };
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+export function discoverLiveAntigravityDaemon(force = false) {
+  const now = Date.now();
+  if (!force && liveDaemonCache.info && now - liveDaemonCache.checkedAt < 5000 && isPidAlive(liveDaemonCache.info.pid)) {
+    return liveDaemonCache.info;
+  }
+  const daemonDir = path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+  try {
+    if (!fs.existsSync(daemonDir)) {
+      liveDaemonCache = { checkedAt: now, info: null };
+      return null;
+    }
+    const files = fs.readdirSync(daemonDir).filter((f) => /^hub_\d+\.json$/i.test(f));
+    const candidates = [];
+    for (const name of files) {
+      const full = path.join(daemonDir, name);
+      try {
+        const st = fs.statSync(full);
+        const parsed = JSON.parse(fs.readFileSync(full, "utf8"));
+        const pid = Number(parsed?.pid || 0);
+        const httpPort = Number(parsed?.httpPort || 0);
+        const csrfToken = String(parsed?.csrfToken || "").trim();
+        if (!httpPort || !csrfToken || !isPidAlive(pid)) continue;
+        candidates.push({
+          pid,
+          httpPort,
+          csrfToken,
+          subclientType: String(parsed?.subclientType || ""),
+          mtimeMs: st.mtimeMs || 0,
+        });
+      } catch {
+        // skip unreadable/corrupt hub file
+      }
+    }
+    candidates.sort((a, b) => {
+      const hubDiff = (b.subclientType === "hub" ? 1 : 0) - (a.subclientType === "hub" ? 1 : 0);
+      if (hubDiff !== 0) return hubDiff;
+      return b.mtimeMs - a.mtimeMs;
+    });
+    const best = candidates[0] || null;
+    const info = best
+      ? {
+          pid: best.pid,
+          lsAddress: `127.0.0.1:${best.httpPort}`,
+          csrfToken: best.csrfToken,
+        }
+      : null;
+    liveDaemonCache = { checkedAt: now, info };
+    return info;
+  } catch {
+    liveDaemonCache = { checkedAt: now, info: null };
+    return null;
+  }
+}
+
+export function readRuntimeEnv(pluginDir, opts = {}) {
   const envFile = path.join(pluginDir, "runtime_env.json");
   let saved = {};
   try {
@@ -338,10 +500,36 @@ export function readRuntimeEnv(pluginDir) {
   } catch {
     // ignore
   }
-  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || saved.ANTIGRAVITY_LS_ADDRESS || "";
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || saved.ANTIGRAVITY_CSRF_TOKEN || "";
+  const liveDaemon = discoverLiveAntigravityDaemon(Boolean(opts.forceLive));
+  let lsAddress = (liveDaemon && liveDaemon.lsAddress) || saved.ANTIGRAVITY_LS_ADDRESS || process.env.ANTIGRAVITY_LS_ADDRESS || "";
+  let csrfToken = (liveDaemon && liveDaemon.csrfToken) || saved.ANTIGRAVITY_CSRF_TOKEN || process.env.ANTIGRAVITY_CSRF_TOKEN || "";
+  if (
+    liveDaemon &&
+    pluginDir &&
+    (saved.ANTIGRAVITY_LS_ADDRESS !== liveDaemon.lsAddress || saved.ANTIGRAVITY_CSRF_TOKEN !== liveDaemon.csrfToken)
+  ) {
+    try {
+      const next = {
+        ...saved,
+        ANTIGRAVITY_LS_ADDRESS: liveDaemon.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: liveDaemon.csrfToken,
+        updatedAt: new Date().toISOString(),
+      };
+      const tmp = `${envFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+      fs.renameSync(tmp, envFile);
+    } catch {
+      // non-fatal
+    }
+  }
   const projectId = process.env.ANTIGRAVITY_PROJECT_ID || saved.ANTIGRAVITY_PROJECT_ID || "";
-  const workspaceDir = process.env.AGY_WORKSPACE_DIR || saved.AGY_WORKSPACE_DIR || DEFAULT_WORKSPACE;
+  const savedWs = typeof saved.AGY_WORKSPACE_DIR === "string" && saved.AGY_WORKSPACE_DIR.trim() && fs.existsSync(saved.AGY_WORKSPACE_DIR)
+    ? saved.AGY_WORKSPACE_DIR
+    : "";
+  const envWs = String(process.env.AGY_WORKSPACE_DIR || "").trim();
+  const workspaceDir = (saved.workspaceSyncedByIde && savedWs)
+    ? savedWs
+    : (envWs || savedWs || DEFAULT_WORKSPACE);
   return { lsAddress, csrfToken, projectId, workspaceDir };
 }
 
@@ -350,42 +538,61 @@ export function persistRuntimeEnvIfPresent(pluginDir) {
   const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
   if (!lsAddress || !csrfToken) return;
   const envFile = path.join(pluginDir, "runtime_env.json");
+  let cur = {};
+  try { cur = JSON.parse(fs.readFileSync(envFile, "utf8")); } catch {}
   const next = {
+    ...cur,
     ANTIGRAVITY_LS_ADDRESS: lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: csrfToken,
-    ANTIGRAVITY_PROJECT_ID: process.env.ANTIGRAVITY_PROJECT_ID || "",
-    AGY_WORKSPACE_DIR: process.env.AGY_WORKSPACE_DIR || DEFAULT_WORKSPACE,
+    ANTIGRAVITY_PROJECT_ID: process.env.ANTIGRAVITY_PROJECT_ID || cur.ANTIGRAVITY_PROJECT_ID || "",
+    AGY_WORKSPACE_DIR: process.env.AGY_WORKSPACE_DIR || cur.AGY_WORKSPACE_DIR || DEFAULT_WORKSPACE,
     updatedAt: new Date().toISOString(),
   };
   try {
-    fs.writeFileSync(envFile, JSON.stringify(next, null, 2), "utf8");
+    const tmp = `${envFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), "utf8");
+    fs.renameSync(tmp, envFile);
   } catch {
     // ignore
   }
 }
 
 async function callConversationService(pluginDir, method, body) {
-  const { lsAddress, csrfToken } = readRuntimeEnv(pluginDir);
-  if (!lsAddress || !csrfToken) {
-    return { ok: false, error: "Chưa có ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN." };
+  const tryOnce = async (forceLive) => {
+    const { lsAddress, csrfToken } = readRuntimeEnv(pluginDir, { forceLive });
+    if (!lsAddress || !csrfToken) {
+      return { ok: false, retryable: false, error: "Chưa có ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN." };
+    }
+    try {
+      const res = await fetch(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": csrfToken,
+        },
+        body: JSON.stringify(body || {}),
+        signal: AbortSignal.timeout(15000),
+      });
+      const raw = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          retryable: res.status === 401 || res.status === 403,
+          error: `HTTP ${res.status}: ${raw.slice(0, 300)}`,
+        };
+      }
+      return { ok: true, data: raw ? JSON.parse(raw) : {} };
+    } catch (err) {
+      return { ok: false, retryable: true, error: err?.message || String(err) };
+    }
+  };
+  const first = await tryOnce(false);
+  if (first.ok || !first.retryable) {
+    return first.ok ? first : { ok: false, error: first.error };
   }
-  try {
-    const res = await fetch(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": csrfToken,
-      },
-      body: JSON.stringify(body || {}),
-      signal: AbortSignal.timeout(15000),
-    });
-    const raw = await res.text();
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}: ${raw.slice(0, 300)}` };
-    return { ok: true, data: raw ? JSON.parse(raw) : {} };
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
-  }
+  const second = await tryOnce(true);
+  return second.ok ? second : { ok: false, error: second.error };
 }
 
 export async function createEmptyConversation(pluginDir, opts = {}) {
@@ -403,6 +610,36 @@ export async function createEmptyConversation(pluginDir, opts = {}) {
   const id = r.data?.conversation?.id || "";
   if (!id) return { ok: false, error: "CreateConversation không trả về conversation.id." };
   return { ok: true, conversationId: id, title };
+}
+
+export async function deleteConversations(pluginDir, conversationIds = []) {
+  const ids = Array.from(
+    new Set(
+      (Array.isArray(conversationIds) ? conversationIds : [])
+        .map((x) => String(x || "").trim())
+        .filter((x) => /^[a-f0-9-]{8,64}$/i.test(x))
+    )
+  );
+  if (!ids.length) {
+    return { ok: false, error: "Danh sách conversationIds trống hoặc không hợp lệ.", deleted: [], failed: [] };
+  }
+  const deleted = [];
+  const failed = [];
+  const CONCURRENCY = 5;
+  for (let i = 0; i < ids.length; i += CONCURRENCY) {
+    const batch = ids.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (conversationId) => {
+        const r = await callConversationService(pluginDir, "DeleteConversation", { conversationId });
+        if (r.ok || /not_found/i.test(String(r.error || ""))) {
+          deleted.push(conversationId);
+        } else {
+          failed.push({ conversationId, error: r.error || "DeleteConversation failed" });
+        }
+      })
+    );
+  }
+  return { ok: deleted.length > 0 || failed.length === 0, deleted, failed };
 }
 
 function resolveSafePath(pluginDir, inputPath) {
@@ -1234,6 +1471,18 @@ export const REMOTE_MCP_TOOLS = [
     },
   },
   {
+    name: "read_image",
+    description: "Đọc ảnh cục bộ (PNG/JPG/WEBP/GIF, tối đa 4MB) trong workspace hoặc thư mục uploads/scratch và trả về khối MCP image (base64) để Gemini Web xem trực tiếp.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Đường dẫn tương đối trong workspace hoặc đường dẫn tuyệt đối tới file ảnh." },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "generate_image",
     description: "Tạo ảnh PNG (giống generate_image của Antigravity SDK) bằng Gemini Image API (nếu có GEMINI_API_KEY) hoặc render SVG/HTML mockup sắc nét bằng Chromium Headless, tự lưu vào artifacts và hiển thị trực tiếp trong thẻ trả lời.",
     inputSchema: {
@@ -1287,7 +1536,55 @@ export const REMOTE_MCP_TOOLS = [
     description: "Kiểm tra trạng thái Antigravity Bridge, workspace hiện tại và danh sách tin nhắn gần đây.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
+  {
+    name: "list_external_mcp",
+    description: "Liệt kê các MCP server khác đã cài trong Antigravity (chỉ trả metadata an toàn, không lộ secret/token). Nếu truyền `server`, lấy danh sách tool của server đó (chặn mặc định nếu chưa nằm trong allowlist hoặc chưa được người dùng duyệt).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Tùy chọn: tên/ID của external MCP server muốn xem danh sách tools (VD: gemini-api-docs, supabase, vercel)." },
+        refresh: { type: "boolean", description: "Bỏ qua cache để tải lại danh sách tools mới nhất." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "call_external_mcp",
+    description: "Gọi một tool trên external MCP server khác đã cài trong Antigravity (qua proxy bảo mật deny-by-default allowlist, chặn SSRF, lọc secret và hỏi duyệt người dùng khi cần).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "Tên/ID của external MCP server (lấy từ list_external_mcp)." },
+        tool: { type: "string", description: "Tên tool trên external MCP server." },
+        arguments: { type: "object", description: "Tham số JSON truyền vào tool của external MCP server." },
+      },
+      required: ["server", "tool"],
+      additionalProperties: false,
+    },
+  },
 ];
+
+// Gắn MCP Tool Annotations chuẩn (readOnlyHint / destructiveHint / idempotentHint)
+// để Gemini Web nhận diện đúng tool chỉ đọc và giảm tối đa hộp thoại hỏi quyền lần đầu.
+const READ_ONLY_REMOTE_TOOLS = new Set([
+  "send_message", "update_status", "update_plan", "agy_read_current_chat",
+  "agy_list_conversations", "agy_get_conversation", "list_dir", "read_file",
+  "search_text", "find_files", "git_status_diff", "get_diagnostics",
+  "read_log_tail", "list_skills", "read_skill", "read_rules", "list_checkpoints",
+  "ask_question", "request_plan_approval", "search_web", "read_image",
+  "get_ide_context", "web_fetch", "antigravity_status", "list_external_mcp",
+]);
+for (const tool of REMOTE_MCP_TOOLS) {
+  if (!tool.annotations) {
+    const isReadOnly = READ_ONLY_REMOTE_TOOLS.has(tool.name);
+    tool.annotations = {
+      readOnlyHint: isReadOnly,
+      destructiveHint: !isReadOnly,
+      idempotentHint: isReadOnly,
+      openWorldHint: tool.name === "search_web" || tool.name === "web_fetch" || tool.name === "browser_action" || tool.name === "call_external_mcp",
+    };
+  }
+}
 
 export async function executeRemoteTool(toolName, args, ctx) {
   const { pluginDir, state, saveState, getTailscaleInfo, emitBus } = ctx;
@@ -1349,7 +1646,11 @@ export async function executeRemoteTool(toolName, args, ctx) {
       const evName = isError ? "on_error" : "post_tool";
       runLifecycleHooks(pluginDir, evName, { callId, tool: toolName, ok: !isError, output: outStr.slice(0, 800) }, hookWsDir).catch(() => {});
     }
-    return textRes(outStr, isError);
+    const content = [{ type: "text", text: outStr }];
+    if (!isError && extra.image && extra.image.data && extra.image.mimeType) {
+      content.push({ type: "image", data: extra.image.data, mimeType: extra.image.mimeType });
+    }
+    return { isError, content };
   };
 
   if (toolName !== "manage_hooks") {
@@ -1941,7 +2242,12 @@ export async function executeRemoteTool(toolName, args, ctx) {
     if (toolName === "manage_policy") {
       const act = String(args.action || "get").toLowerCase();
       if (act === "get") return finish(JSON.stringify(loadPolicy(pluginDir, hookWsDir), null, 2));
-      if (act === "set") return finish(JSON.stringify(savePolicy(pluginDir, args, hookWsDir), null, 2));
+      if (act === "set") {
+        // Security invariant: never allow remote MCP calls to silently mutate externalMcpAllowlist
+        const safeArgs = { ...args };
+        delete safeArgs.externalMcpAllowlist;
+        return finish(JSON.stringify(savePolicy(pluginDir, safeArgs, hookWsDir), null, 2));
+      }
       return finish(`Action không hợp lệ: ${act}`, true);
     }
 
@@ -2073,6 +2379,35 @@ export async function executeRemoteTool(toolName, args, ctx) {
       return finish(JSON.stringify(res, null, 2), !res.ok, { resolvedPath: filePath });
     }
 
+    if (toolName === "read_image") {
+      const target = resolveSafePath(pluginDir, args.path);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return finish(`Không tìm thấy file ảnh: ${target}`, true);
+      }
+      const ext = path.extname(target).toLowerCase();
+      const mimeMap = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+      };
+      const mimeType = mimeMap[ext];
+      if (!mimeType) {
+        return finish(`Định dạng không hỗ trợ (${ext || "không có đuôi"}). Chỉ hỗ trợ PNG, JPG, WEBP, GIF.`, true);
+      }
+      const st = fs.statSync(target);
+      if (st.size > 4 * 1024 * 1024) {
+        return finish(`Ảnh quá lớn (${(st.size / (1024 * 1024)).toFixed(2)} MB > giới hạn 4 MB).`, true);
+      }
+      const buf = fs.readFileSync(target);
+      return finish(
+        `Đã đọc ảnh ${path.basename(target)} (${Math.max(1, Math.round(buf.length / 1024))} KB, ${mimeType}).`,
+        false,
+        { resolvedPath: target, image: { data: buf.toString("base64"), mimeType } }
+      );
+    }
+
     if (toolName === "web_fetch") {
       const targetUrl = String(args.url || "").trim();
       if (!/^https?:\/\//i.test(targetUrl)) return finish("URL phải bắt đầu bằng http:// hoặc https://.", true);
@@ -2116,6 +2451,108 @@ export async function executeRemoteTool(toolName, args, ctx) {
         messagesCount: state.messages.length,
         recentMessages: state.messages.slice(-5).reverse(),
       }, null, 2));
+    }
+
+    if (toolName === "list_external_mcp") {
+      const polCfg = loadPolicy(pluginDir, hookWsDir);
+      const servers = discoverExternalMcpServers();
+      const targetName = String(args.server || "").trim();
+      if (!targetName) {
+        const sanitized = servers.map((s) => sanitizeServerInfo(s, polCfg.externalMcpAllowlist));
+        return finish(JSON.stringify({
+          ok: true,
+          policyMode: polCfg.mode,
+          allowlist: polCfg.externalMcpAllowlist,
+          servers: sanitized,
+          note: "Chính sách mặc định từ chối (deny-by-default): server cần có trong allowlist hoặc được người dùng duyệt trực tiếp trước khi kết nối.",
+        }, null, 2));
+      }
+      const srv = findExternalServer(targetName, servers);
+      if (!srv) return finish(`Không tìm thấy external MCP server "${targetName}".`, true);
+      if (srv.disabled) return finish(`External MCP server "${srv.id}" đang bị tắt (disabled).`, true);
+
+      const info = sanitizeServerInfo(srv, polCfg.externalMcpAllowlist);
+      if (!info.allowed) {
+        const decision = await requestInteractivePrompt({
+          kind: "external_mcp_approval",
+          title: `Duyệt kết nối External MCP: ${srv.id}`,
+          question: `Gemini Web muốn kết nối tới external MCP "${srv.id}" (${srv.transport}${srv.urlHost ? ` · ${srv.urlHost}` : ""}) để đọc danh sách tools.`,
+          detail: `Server: ${srv.id}\nTransport: ${srv.transport}\nHas auth headers/env: ${srv.hasHeaders || srv.hasEnv ? "Yes" : "No"}`,
+          options: ["Approve once", "Always allow server", "Reject"],
+        }, emit, polCfg.approvalTimeoutSec);
+        if (!decision.ok || !decision.approved) {
+          return finish(`Bị chặn bởi chính sách deny-by-default cho external MCP "${srv.id}": ${decision.note || decision.error || "Rejected"}`, true);
+        }
+        if (decision.alwaysAllow || /always\s*allow/i.test(String(decision.selected || ""))) {
+          addExternalMcpToAllowlist(pluginDir, srv.id, hookWsDir);
+        }
+      }
+      const tools = await fetchExternalServerTools(srv, pluginDir, hookWsDir, Boolean(args.refresh));
+      return finish(JSON.stringify({
+        ok: true,
+        server: sanitizeServerInfo(srv, loadPolicy(pluginDir, hookWsDir).externalMcpAllowlist),
+        tools,
+      }, null, 2));
+    }
+
+    if (toolName === "call_external_mcp") {
+      const targetName = String(args.server || "").trim();
+      const targetTool = String(args.tool || "").trim();
+      if (!targetName || !targetTool) return finish("Thiếu tham số server hoặc tool.", true);
+      const polCfg = loadPolicy(pluginDir, hookWsDir);
+      const servers = discoverExternalMcpServers();
+      const srv = findExternalServer(targetName, servers);
+      if (!srv) return finish(`Không tìm thấy external MCP server "${targetName}".`, true);
+      if (srv.disabled) return finish(`External MCP server "${srv.id}" đang bị tắt (disabled).`, true);
+
+      const info = sanitizeServerInfo(srv, polCfg.externalMcpAllowlist);
+      const argPreview = redactSecrets(JSON.stringify(args.arguments || {}, null, 2)).slice(0, 600);
+      let serverJustApproved = false;
+
+      if (!info.allowed) {
+        const decision = await requestInteractivePrompt({
+          kind: "external_mcp_approval",
+          title: `Duyệt gọi External MCP: ${srv.id} / ${targetTool}`,
+          question: `Server "${srv.id}" chưa có trong allowlist. Cho phép Gemini Web gọi tool "${targetTool}"?`,
+          detail: `Server: ${srv.id} (${srv.transport}${srv.urlHost ? ` · ${srv.urlHost}` : ""})\nTool: ${targetTool}\nArgs:\n${argPreview}`,
+          options: ["Approve once", "Always allow server", "Reject"],
+        }, emit, polCfg.approvalTimeoutSec);
+        if (!decision.ok || !decision.approved) {
+          return finish(`Bị từ chối gọi external MCP "${srv.id}/${targetTool}": ${decision.note || decision.error || "Rejected"}`, true);
+        }
+        if (decision.alwaysAllow || /always\s*allow/i.test(String(decision.selected || ""))) {
+          addExternalMcpToAllowlist(pluginDir, srv.id, hookWsDir);
+        }
+        serverJustApproved = true;
+      }
+
+      // Check readOnlyHint on the target tool if not already approved in this turn
+      if (!serverJustApproved && polCfg.mode !== "always-proceed") {
+        let isReadOnly = false;
+        try {
+          const tools = await fetchExternalServerTools(srv, pluginDir, hookWsDir, false);
+          const matched = tools.find((t) => t.name === targetTool);
+          isReadOnly = Boolean(matched?.readOnlyHint);
+        } catch {
+          isReadOnly = false;
+        }
+        const needsToolPrompt = polCfg.mode === "strict" || polCfg.mode === "request-review" || !isReadOnly;
+        if (needsToolPrompt) {
+          const decision = await requestInteractivePrompt({
+            kind: "external_mcp_call",
+            title: `Duyệt tool External MCP (${polCfg.mode})`,
+            question: `Gemini Web muốn gọi "${targetTool}" trên "${srv.id}":`,
+            detail: `Server: ${srv.id}\nTool: ${targetTool} (${isReadOnly ? "readOnly" : "write/unknown"})\nArgs:\n${argPreview}`,
+            options: ["Approve", "Reject"],
+          }, emit, polCfg.approvalTimeoutSec);
+          if (!decision.ok || !decision.approved) {
+            return finish(`Bị từ chối gọi "${srv.id}/${targetTool}": ${decision.note || decision.error || "Rejected"}`, true);
+          }
+        }
+      }
+
+      const callRes = await invokeExternalServerTool(srv, targetTool, args.arguments || {}, pluginDir, hookWsDir);
+      return finish(callRes.text, !callRes.ok);
     }
 
     return finish(`Tool không tồn tại: ${toolName}`, true);

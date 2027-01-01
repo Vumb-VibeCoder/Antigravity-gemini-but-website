@@ -124,6 +124,33 @@ A healthy installation reports `PASS` with `themeActive: true`, `hasSelectorCoun
 
 ---
 
+## Linux / CachyOS / macOS Installation & Usage
+
+```bash
+git clone https://github.com/Vumb-VibeCoder/Antigravity-gemini-but-website.git
+cd Antigravity-gemini-but-website
+cargo build --release
+./target/release/agy-theme build
+./scripts/sync-plugin-unix.sh to-local
+./start-antigravity-mod.sh
+```
+
+- **Desktop launcher (KDE / GNOME / CachyOS):** Run `./start-antigravity-mod.sh --install-desktop` to automatically generate `~/.local/share/applications/antigravity-mod.desktop` (no manual `.desktop` wrapper needed).
+- **Custom paths (optional):** Set `AGY_CHROME_PATH` if your Chromium/Chrome/Brave binary is in a non-standard location, or `AGY_BIN` if `antigravity` is not on `PATH`.
+- **Automatic workspace sync:** Switching projects/files in Antigravity automatically syncs the active workspace directory to the Bridge (`runtime_env.json`) — no need to hardcode `AGY_WORKSPACE_DIR`.
+
+---
+
+## Gemini Web MCP Requirements & Troubleshooting
+
+- **Why "Custom apps / + Custom" may not appear in Gemini Web (Free Tier / Region):**
+  - Google currently gates Custom MCP Connectors on `gemini.google.com` (**Customize → Connectors → + Custom** or **Settings → Connected Apps → Custom apps**) to **personal Google accounts (18+)**, **English UI**, **Keep Activity ON**, and **US region** (users outside the US typically need a **Google AI Pro/Ultra** plan or a US VPN to see `+ Custom`).
+  - Even without a custom MCP connector, basic Gemini Web chat inside Antigravity still works — MCP is only required for agentic file/terminal tool execution.
+- **First-time MCP tool approval prompts:**
+  - Read-only tools are marked with MCP `readOnlyHint: true` annotations, and whenever Gemini Web prompts `"Let Gemini use [tool]?"`, Chrome automatically pops up so you can click **Always allow** (and hides again right after). You can also switch trusted tools to **Always allow** once under `gemini.google.com/customize/connectors`.
+
+---
+
 ## Uninstall
 
 To stop the background theme daemon, remove startup entries, and restore Antigravity's default UI:
